@@ -7,6 +7,8 @@ require "./quic/frame"
 require "./quic/crypto/hkdf"
 require "./quic/crypto/keys"
 require "./quic/crypto/protection"
+require "./quic/transport_parameters"
+require "./quic/tls"
 
 # QUIC version 1 (RFC 9000, 9001, 9002): the transport HTTP/3 runs on.
 #
