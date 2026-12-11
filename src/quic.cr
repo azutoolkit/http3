@@ -9,6 +9,11 @@ require "./quic/crypto/keys"
 require "./quic/crypto/protection"
 require "./quic/transport_parameters"
 require "./quic/tls"
+require "./quic/range_set"
+require "./quic/send_buffer"
+require "./quic/recv_buffer"
+require "./quic/recovery"
+require "./quic/ack_tracker"
 
 # QUIC version 1 (RFC 9000, 9001, 9002): the transport HTTP/3 runs on.
 #
