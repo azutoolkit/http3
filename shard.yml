@@ -1,0 +1,16 @@
+name: http3
+version: 0.1.0
+
+authors:
+  - Elias J. Perez <eliasjpr@gmail.com>
+
+description: |
+  QUIC (RFC 9000, 9001, 9002), QPACK (RFC 9204) and HTTP/3 (RFC 9114) in Crystal
+
+crystal: ">= 1.22.1"
+
+dependencies:
+  http2:
+    github: azutoolkit/http2
+
+license: MIT

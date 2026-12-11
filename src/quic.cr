@@ -1,0 +1,20 @@
+require "./quic/error"
+require "./quic/reader"
+require "./quic/varint"
+require "./quic/connection_id"
+require "./quic/packet"
+require "./quic/frame"
+require "./quic/crypto/hkdf"
+require "./quic/crypto/keys"
+require "./quic/crypto/protection"
+
+# QUIC version 1 (RFC 9000, 9001, 9002): the transport HTTP/3 runs on.
+#
+# The protocol is written without sockets or clocks of its own: datagrams and
+# the time go in, datagrams come out, so every rule can be tested in memory.
+module QUIC
+  VERSION_1 = 0x00000001_u32
+
+  # The versions this implementation speaks, preferred first.
+  SUPPORTED_VERSIONS = [VERSION_1]
+end
