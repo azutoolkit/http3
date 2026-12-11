@@ -233,7 +233,11 @@ module QUIC
         return
       end
 
-      return unless known_destination?(header)
+      unless known_destination?(header)
+        # a stateless reset looks like a packet with any connection ID
+        detect_stateless_reset(packet) if space_id.application?
+        return
+      end
       # a server's Initial packets come in datagrams of 1200 bytes at least
       return if server? && space_id.initial? && datagram_size < MAX_DATAGRAM_SIZE
 
