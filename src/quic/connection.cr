@@ -65,6 +65,10 @@ module QUIC
     getter? address_validated : Bool
     # Called, outside the calls of the driver, when there is something to
     # send: a stream was written, opened, reset.
+    # The peer's address and this endpoint's, when the connection runs over
+    # a socket.
+    property remote_address : Socket::IPAddress?
+    property local_address : Socket::IPAddress?
     property on_wake : Proc(Nil)?
     # Called with a connection ID given out (true) or retired (false).
     property on_connection_id : Proc(ConnectionID, Bool, Nil)?

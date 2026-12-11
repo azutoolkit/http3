@@ -47,8 +47,8 @@ describe QPACK do
 
   it "refuses a field section that needs a dynamic table" do
     expect_raises(QPACK::Error, /dynamic/) { decode(hex("0200 80")) }
-    expect_raises(QPACK::Error, /dynamic/) { decode(hex("0000 80")) }   # indexed, dynamic
-    expect_raises(QPACK::Error, /dynamic/) { decode(hex("0000 10")) }   # indexed, post-base
+    expect_raises(QPACK::Error, /dynamic/) { decode(hex("0000 80")) }      # indexed, dynamic
+    expect_raises(QPACK::Error, /dynamic/) { decode(hex("0000 10")) }      # indexed, post-base
     expect_raises(QPACK::Error, /dynamic/) { decode(hex("0000 4001 61")) } # name reference, dynamic
     expect_raises(QPACK::Error, /dynamic/) { decode(hex("0000 0001 61")) } # name reference, post-base
   end

@@ -172,6 +172,8 @@ module QUIC
       connection = Connection.server(@config, @context, Time.instant, scid: scid, dcid: header.scid,
         initial_dcid: header.dcid, original_dcid: original_dcid, retry_scid: retry_scid, address_validated: validated,
         reset_token: ->(cid : ConnectionID) { Server.reset_token(reset_key, cid) })
+      connection.remote_address = address
+      connection.local_address = @socket.try(&.local_address)
       entry = Entry.new(connection, address, header.dcid)
 
       connection.on_wake = -> { Endpoint.wake(entry.wake) }

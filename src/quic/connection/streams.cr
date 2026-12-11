@@ -203,6 +203,11 @@ module QUIC
     end
 
     # :nodoc:
+    def stream_read_finished?(stream : Stream) : Bool
+      synchronize { stream.recv.try(&.finished?) || false }
+    end
+
+    # :nodoc:
     def stream_flushed?(stream : Stream) : Bool
       synchronize do
         send = stream.send || return true

@@ -1,4 +1,5 @@
 require "log"
+require "socket"
 require "./quic/error"
 require "./quic/reader"
 require "./quic/varint"

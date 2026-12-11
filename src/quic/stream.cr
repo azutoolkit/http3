@@ -122,6 +122,11 @@ module QUIC
       send.try(&.finished?) || false
     end
 
+    # Whether the peer ended the stream and everything it sent was read.
+    def read_finished? : Bool
+      @connection.stream_read_finished?(self)
+    end
+
     # Abandons sending: the peer is told with RESET_STREAM and *code*.
     def reset(code : UInt64) : Nil
       @connection.stream_reset(self, code)
