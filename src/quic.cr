@@ -14,6 +14,7 @@ require "./quic/send_buffer"
 require "./quic/recv_buffer"
 require "./quic/recovery"
 require "./quic/ack_tracker"
+require "./quic/connection"
 
 # QUIC version 1 (RFC 9000, 9001, 9002): the transport HTTP/3 runs on.
 #

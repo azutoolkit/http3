@@ -38,6 +38,13 @@ module QUIC
     # the initial RTT, by which time the idle timeout has closed the connection.
     MAX_PTO_BACKOFF = 8
 
+    # Stream or handshake data a packet carried: the bytes stay in the send
+    # buffer, to be sent again if the packet is lost.
+    record StreamRange, stream_id : UInt64, offset : UInt64, size : Int32, fin : Bool
+    record CryptoRange, offset : UInt64, size : Int32
+
+    alias Sent = Frame | StreamRange | CryptoRange
+
     class SentPacket
       getter number : UInt64
       getter time : Time::Instant
@@ -46,7 +53,7 @@ module QUIC
       # Counts against the congestion window: ack-eliciting or padded.
       getter? in_flight : Bool
       # What to send again if the packet is lost.
-      getter frames : Array(Frame)
+      getter frames : Array(Sent)
 
       def initialize(@number, @time, @size, @ack_eliciting, @in_flight, @frames)
       end

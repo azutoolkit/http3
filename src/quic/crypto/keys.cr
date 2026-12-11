@@ -190,6 +190,14 @@ module QUIC
 
     # The keys of Initial packets, which anyone who sees the client's first
     # destination connection ID can derive (RFC 9001, section 5.2).
+    # Compares secrets in a time that does not depend on where they differ.
+    def self.same?(a : Bytes, b : Bytes) : Bool
+      return false unless a.size == b.size
+      difference = 0_u8
+      a.size.times { |i| difference |= a.unsafe_fetch(i) ^ b.unsafe_fetch(i) }
+      difference == 0
+    end
+
     def self.initial_keys(dcid : ConnectionID) : KeyPair
       hash = OpenSSL::Algorithm::SHA256
       initial = HKDF.extract(hash, INITIAL_SALT_V1, dcid.bytes)

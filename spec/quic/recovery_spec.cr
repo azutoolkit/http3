@@ -7,7 +7,7 @@ private def at(ms) : Time::Instant
 end
 
 private def send(recovery, number, ms, space = QUIC::Space::Application, size = 1200, ack_eliciting = true)
-  packet = QUIC::Recovery::SentPacket.new(number.to_u64, at(ms), size, ack_eliciting, ack_eliciting, [] of QUIC::Frame)
+  packet = QUIC::Recovery::SentPacket.new(number.to_u64, at(ms), size, ack_eliciting, ack_eliciting, [] of QUIC::Recovery::Sent)
   recovery.on_packet_sent(space, packet)
   packet
 end
