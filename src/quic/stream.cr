@@ -39,6 +39,24 @@ module QUIC
     # The highest offset this endpoint lets the peer send.
     # :nodoc:
     property recv_limit : UInt64
+    # The size of the receive window, and whether a reader found nothing since
+    # it last moved: then the window may be what slows the peer down.
+    # :nodoc:
+    property recv_window : UInt64
+    # :nodoc:
+    property? waited : Bool = false
+    # What `Connection#stream_progress` saw last of what was sent on the stream
+    # and on the connection.
+    # :nodoc:
+    property sent_seen = 0_u64
+    # :nodoc:
+    property data_sent_seen = 0_u64
+    # Streams with a lower urgency are sent first (0 to 7). Of those as urgent,
+    # one that is `whole` is sent to its end before the next.
+    # :nodoc:
+    getter urgency : Int32 = 3
+    # :nodoc:
+    getter? whole : Bool = false
     # :nodoc:
     property? queued : Bool = false
     # :nodoc:
@@ -67,6 +85,7 @@ module QUIC
 
     # :nodoc:
     def initialize(@connection : Connection, @id : UInt64, sending : Bool, receiving : Bool, @send_limit : UInt64, @recv_limit : UInt64)
+      @recv_window = @recv_limit
       @send = SendBuffer.new if sending
       @recv = RecvBuffer.new if receiving
     end
@@ -86,7 +105,7 @@ module QUIC
         if count = @connection.stream_read(self, slice)
           return count
         end
-        wait(@readable, read_timeout, "read")
+        wait_readable(read_timeout)
       end
     end
 
@@ -99,13 +118,49 @@ module QUIC
       until slice.empty?
         count = @connection.stream_write(self, slice)
         slice += count
-        wait(@writable, write_timeout, "write") if count == 0
+        wait_writable(write_timeout) if count == 0
       end
+    end
+
+    # Waits until there may be something to read.
+    def wait_readable(timeout : Time::Span?) : Nil
+      wait(@readable, timeout, "read")
+    end
+
+    # Waits until there may be room to write.
+    def wait_writable(timeout : Time::Span?) : Nil
+      wait(@writable, timeout, "write")
+    end
+
+    # Sets when the stream is sent, among the others of its connection.
+    def prioritize(urgency : Int32, whole : Bool) : Nil
+      @connection.stream_prioritize(self, urgency.clamp(0, 7), whole)
+    end
+
+    # :nodoc:
+    def set_priority(@urgency : Int32, @whole : Bool) : Nil
     end
 
     # Writes what fits the send buffer, without waiting. Returns the count.
     def write_available(slice : Bytes) : Int32
       @connection.stream_write(self, slice)
+    end
+
+    # Whether the end was written, and all of it sent at least once.
+    def sent? : Bool
+      @connection.stream_sent?(self)
+    end
+
+    # Whether the peer gave the stream up, or this endpoint did.
+    def abandoned? : Bool
+      !@connection.open? || !(reset_sent || reset_received || stop_received).nil?
+    end
+
+    # Bytes the peer took since the last call, on the stream or, while that
+    # waits for its turn, on the connection.
+    # :nodoc:
+    def progress : UInt64
+      @connection.stream_progress(self)
     end
 
     # Ends the stream after what was written. The peer can still send.

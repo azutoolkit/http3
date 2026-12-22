@@ -13,6 +13,10 @@ class Pair
   getter client_bytes = 0_u64
   getter server_bytes = 0_u64
   getter config : QUIC::Config
+  # Where the server sees the client, if anywhere. What the server sends
+  # elsewhere is counted, and lost.
+  property client_address : Socket::IPAddress?
+  getter astray = 0
   property server_options : NamedTuple(address_validated: Bool) = {address_validated: false}
 
   def initialize(@config = QUIC::Config.new, client_config : QUIC::Config? = nil, alpn = "h3", @server_context = TestTLS.server_context)
@@ -31,7 +35,7 @@ class Pair
     datagrams.each do |bytes|
       if to_server
         accept(bytes) unless @server
-        @server.try(&.receive(bytes.dup, @now))
+        @server.try(&.receive(bytes.dup, @now, @client_address))
       else
         @client.receive(bytes.dup, @now)
       end
@@ -44,6 +48,7 @@ class Pair
     @server = QUIC::Connection.server(@config, @server_context, @now,
       scid: QUIC::ConnectionID.random(QUIC::Connection::LOCAL_CID_SIZE), dcid: header.scid, initial_dcid: header.dcid,
       address_validated: @server_options[:address_validated])
+    server.remote_address = @client_address
   rescue QUIC::DecodeError
   end
 
@@ -64,7 +69,11 @@ class Pair
           @server_sent += 1
           @server_bytes += datagram.size
           moved = true
-          deliver(datagram, to_server: false)
+          if server.destination == @client_address
+            deliver(datagram, to_server: false)
+          else
+            @astray += datagram.size
+          end
         end
       end
       return any unless moved
@@ -139,6 +148,11 @@ class QUIC::Connection
 
   def open_streams : Int32
     @streams.size
+  end
+
+  # Updates the keys whether the protocol allows it or not.
+  def force_key_update : Nil
+    synchronize { update_keys(nil) }
   end
 
   def key_phase : Bool

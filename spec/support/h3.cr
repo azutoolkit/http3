@@ -16,8 +16,8 @@ class H3Client
   getter quic : QUIC::Client
   getter! control : QUIC::Stream
 
-  def initialize(port : Int32, settings : Bool = true)
-    @quic = QUIC::Client.connect("127.0.0.1", port, TestTLS.client_context, "h3", hostname: "localhost")
+  def initialize(port : Int32, settings : Bool = true, config : QUIC::Config = QUIC::Config.new)
+    @quic = QUIC::Client.connect("127.0.0.1", port, TestTLS.client_context, "h3", config, hostname: "localhost")
     if settings
       @control = stream = uni(W::STREAM_CONTROL)
       stream.write(W.frame(W::SETTINGS, Bytes.empty))
@@ -151,6 +151,11 @@ module H3Spec
       response.print "started"
       response.flush
       raise "boom"
+    when "/hints"
+      if response.is_a?(HTTP3::Response)
+        2.times { |i| response.early_hints(HTTP::Headers{"Link" => "</#{i}.css>; rel=preload"}) }
+      end
+      response.print "hinted"
     when "/ignore-body"
       response.print "ignored"
     when "/slow"

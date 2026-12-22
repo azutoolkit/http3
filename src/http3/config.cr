@@ -15,11 +15,17 @@ module HTTP3
     # opened the stream.
     property header_timeout : Time::Span = 10.seconds
 
-    # Time one read of a request body may wait for the client.
+    # Time a handler waits for more of a request body.
     property read_timeout : Time::Span = 30.seconds
 
-    # Time one write may wait for a client that stopped reading.
+    # Time a handler waits for the client to take more of the response.
     property write_timeout : Time::Span = 30.seconds
+
+    # Bytes a second a client must send of a request body a handler waits for,
+    # or take of a response, once the timeouts above are used up: every wait
+    # counts against them, and what moves gives time back. A response that waits
+    # only because others are sent first is not slow. 0: any byte is enough.
+    property min_transfer_rate : Int32 = 1024
 
     # Frames and streams that cost the server work without moving a request
     # forward (unknown frames and streams, empty DATA frames, requests

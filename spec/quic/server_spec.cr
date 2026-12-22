@@ -1,5 +1,7 @@
 require "../spec_helper"
+require "log/spec"
 require "../support/tls"
+require "../support/relay"
 
 private def with_server(retry = QUIC::Server::Retry::Never, config = QUIC::Config.new, secret = Random::Secure.random_bytes(32), &)
   server = QUIC::Server.new(TestTLS.server_context, config, secret)
@@ -64,6 +66,13 @@ private def with_socket(port : Int32, &)
     yield socket
   ensure
     socket.close
+  end
+end
+
+class QUIC::Server
+  # How many IDs it finds connections by.
+  def ids : Int32
+    @mutex.synchronize { @entries.size }
   end
 end
 
@@ -247,9 +256,94 @@ if QUIC::TLS.available?
       end
     end
 
+    it "follows a client whose port changes" do
+      with_server do |server, port|
+        relay = LossyRelay.new(port)
+        client = connect(relay.port)
+        echo(client, "before".to_slice).should eq("before".to_slice)
+        relay.rebind
+        started = Time.instant
+        data = Random.new(1).random_bytes(300_000)
+        echo(client, data).should eq(data)
+        (Time.instant - started).should be < 3.seconds
+        server.connections.should eq(1)
+      ensure
+        client.try(&.close)
+        relay.try(&.close)
+      end
+    end
+
+    it "counts the handshakes in progress" do
+      with_server do |server, port|
+        with_socket(port, &.send(first_flight))
+        client = connect(port)
+        echo(client, "x".to_slice)
+        server.connections.should eq(2)
+        server.handshakes.should eq(1)
+        client.close
+      end
+    end
+
+    it "forgets every ID of a connection that is over, and no other" do
+      with_server do |server, port|
+        clients = Array.new(3) { connect(port) }
+        clients.each { |client| echo(client, "x".to_slice) }
+        ids = server.ids
+        clients.first.close
+        deadline = Time.instant + 3.seconds
+        while server.connections > 2 && Time.instant < deadline
+          sleep 5.milliseconds
+        end
+        server.ids.should eq(ids // 3 * 2)
+        echo(clients.last, "still here".to_slice).should eq("still here".to_slice)
+        clients.each(&.close)
+      end
+    end
+
+    it "raises when its socket fails, and not when it is closed" do
+      server = QUIC::Server.new(TestTLS.server_context)
+      expect_raises(QUIC::Error) { server.listen { } }
+
+      server.bind("127.0.0.1", 0)
+      result = Channel(Exception?).new(1)
+      spawn do
+        server.listen { }
+        result.send(nil)
+      rescue ex
+        result.send(ex)
+      end
+      Fiber.yield
+      server.close
+      result.receive.should be_nil
+    end
+
+    it "warns when the system gives the socket small buffers" do
+      Log.capture("quic") do |logs|
+        server = QUIC::Server.new(TestTLS.server_context)
+        server.bind("127.0.0.1", 0)
+        limit = File.read("/proc/sys/net/core/rmem_max").to_i rescue 0
+        if limit > 0 && limit < QUIC::Server::SOCKET_BUFFER
+          logs.check(:warn, /net\.core\.rmem_max/)
+        else
+          logs.empty
+        end
+        server.close
+      end
+    end
+
+    it "sends a stateless reset one byte smaller than what came, 64 at most" do
+      with_server do |_, port|
+        {29, 30, 43, 64, 65, 200}.each do |size|
+          packet = Random::Secure.random_bytes(size)
+          packet[0] = 0x40_u8 | (packet[0] & 0x3f)
+          exchange(port, packet).not_nil!.size.should eq(Math.min(size - 1, 64))
+        end
+      end
+    end
+
     it "does not answer a packet too small for a stateless reset to be smaller" do
       with_server do |_, port|
-        packet = Random::Secure.random_bytes(22)
+        packet = Random::Secure.random_bytes(28)
         packet[0] = 0x40_u8 | (packet[0] & 0x3f)
         exchange(port, packet).should be_nil
       end

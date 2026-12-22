@@ -17,21 +17,27 @@ module QUIC
     # A packet smaller than this is not worth adding to a datagram.
     private MIN_PAYLOAD = 24
 
-    # The next datagram to send, nil when there is nothing to send now.
+    # When a stream may send again, after its turn was put off to spread the
+    # packets.
+    @pace_deadline : Time::Instant?
+
+    # The next datagram to send, nil when there is nothing to send now. It goes
+    # to `destination`.
     def transmit(now : Time::Instant) : Bytes?
       synchronize do
         case @state
         when .closed?, .draining? then nil
         when .closing?            then transmit_close
-        else                           transmit_packets(now)
+        else                           transmit_path(now) || transmit_packets(now)
         end
       end
     end
 
     private def transmit_packets(now : Time::Instant) : Bytes?
-      # an address that is not validated gets three times what it sent, at
-      # most (RFC 9000, section 8.1): whole datagrams only, to keep this simple
-      return nil if amplification_blocked?
+      @pace_deadline = nil
+      limit = datagram_limit
+      return nil if limit == 0
+      @destination = @peer
       maybe_update_keys
 
       packets = [] of Outgoing
@@ -43,7 +49,7 @@ module QUIC
 
         number_size = Packet.number_size(space.next_number, @recovery.largest_acked(id))
         overhead = header_size(id, number_size) + Crypto::TAG_SIZE
-        room = MAX_DATAGRAM_SIZE - used - overhead
+        room = limit - used - overhead
         next if room < MIN_PAYLOAD
 
         packet = build_packet(id, space, number_size, room, now) || next
@@ -55,9 +61,9 @@ module QUIC
       # datagrams with Initial packets are padded: a client's always, a
       # server's when they elicit an acknowledgement (RFC 9000, section 14.1)
       padded = packets.any? { |packet| packet.space.initial? && (!server? || packet.ack_eliciting?) }
-      if padded && used < MAX_DATAGRAM_SIZE
+      if padded && used < limit
         last = packets.last.payload
-        (MAX_DATAGRAM_SIZE - used).times { last.write_byte(0_u8) }
+        (limit - used).times { last.write_byte(0_u8) }
       end
 
       datagram = IO::Memory.new(MAX_DATAGRAM_SIZE)
@@ -124,7 +130,7 @@ module QUIC
       # a probe goes out whatever the congestion window says
       if @recovery.room? || space.probes > 0
         write_crypto(packet, space, room)
-        write_application(packet, room) if id.application?
+        write_application(packet, room, now, probe: space.probes > 0) if id.application?
       end
 
       if space.probes > 0 && !packet.ack_eliciting? && room - payload.pos >= 1
@@ -140,11 +146,7 @@ module QUIC
         space.acks.sent
       end
       space.probes -= 1 if packet.ack_eliciting? && space.probes > 0
-      space.next_number += 1
-      if id.application?
-        @phase_first_sent ||= packet.number
-        @phase_sent += 1
-      end
+      number_sent(space, packet.number)
       packet
     end
 
@@ -171,17 +173,9 @@ module QUIC
       end
     end
 
-    private def write_application(packet : Outgoing, room : Int32) : Nil
-      payload = packet.payload
-
+    private def write_application(packet : Outgoing, room : Int32, now : Time::Instant, probe : Bool) : Nil
       if @handshake_done_pending && write_frame(packet, Frame::HandshakeDone.new, room)
         @handshake_done_pending = false
-      end
-
-      if (response = @path_response) && room - payload.pos >= 9
-        Frame::PathResponse.new(response).encode(payload)
-        packet.ack_eliciting = true
-        @path_response = nil
       end
 
       if @max_data_dirty && write_frame(packet, Frame::MaxData.new(@recv_max_data), room)
@@ -210,7 +204,12 @@ module QUIC
         @control.shift
       end
 
-      write_streams(packet, room)
+      return if @sendable.empty?
+      if !probe && (time = @recovery.paced_until(now))
+        @pace_deadline = time
+      else
+        write_streams(packet, room)
+      end
     end
 
     # Writes a frame that is sent again if lost. Returns false when the
@@ -228,47 +227,38 @@ module QUIC
       payload = packet.payload
 
       @sendable.size.times do
-        stream = @sendable.first? || break
+        stream = @sendable.shift? || break
         send = stream.send
-        if send.nil? || stream.reset_sent || stream.removed?
-          dequeue
-          next
-        end
+        next if send.nil? || stream.reset_sent || stream.removed?
 
         # new data must fit the stream's window and the connection's
         limit = Math.min(stream.send_limit, send.sent + (@send_max_data - @sent_data))
         unless send.pending?(limit)
-          dequeue
           @blocked << stream if send.blocked?(limit)
           next
         end
 
         left = room - payload.pos
         max = left - Frame::Stream.overhead(stream.id, send.written, left)
-        break if max < 1
+        if max < 1
+          @sendable.back(stream)
+          break
+        end
 
         before = send.sent
-        chunk = send.take(max, limit)
-        dequeue
-        next unless chunk
-
-        offset, data, fin = chunk
+        offset, data, fin = send.take(max, limit) || next
         @sent_data += send.sent - before
         Frame::Stream.new(stream.id, offset, data, fin).encode(payload)
         packet.sent << Recovery::StreamRange.new(stream.id, offset, data.size, fin)
         packet.ack_eliciting = true
 
-        # back of the line: streams take turns
+        send.sent_all? ? stream.notify_writable : notify_room(stream, send)
         if send.pending?(Math.min(stream.send_limit, send.sent + (@send_max_data - @sent_data)))
-          enqueue(stream)
+          @sendable.again(stream)
         elsif send.blocked?(Math.min(stream.send_limit, send.sent + (@send_max_data - @sent_data)))
           @blocked << stream
         end
       end
-    end
-
-    private def dequeue : Nil
-      @sendable.shift.queued = false
     end
 
     # Changes the 1-RTT keys before the AEAD's limit on packets per key.
@@ -292,8 +282,10 @@ module QUIC
     private def transmit_close : Bytes?
       return nil unless @close_pending
       @close_pending = false
-      return nil if amplification_blocked?
+      # the peer's first packet came in a datagram of full size
+      return nil if !handshake_confirmed? && datagram_limit == 0
       frame = @close_frame || return nil
+      @destination = @peer
 
       datagram = IO::Memory.new(MAX_DATAGRAM_SIZE)
       spaces = handshake_confirmed? ? [Space::Application] : Space.values

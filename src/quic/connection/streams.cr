@@ -12,7 +12,7 @@ module QUIC
     # Frames to send that are not derived from state: resets, connection IDs.
     @control = Deque(Frame).new
     # Streams with data to send, served in turn.
-    @sendable = Deque(Stream).new
+    @sendable = SendQueue.new
     # Streams that wait for the peer's flow control window.
     @blocked = Set(Stream).new
     # Streams whose receive window grew: MAX_STREAM_DATA is due.
@@ -137,6 +137,7 @@ module QUIC
           consumed(stream, count.to_u64)
           return count
         end
+        stream.waited = true
         return 0 if recv.finished?
         raise closed_error unless open?
         nil
@@ -153,7 +154,7 @@ module QUIC
         end
         raise IO::Error.new("stream #{stream.id} is closed") if send.finished? || stream.reset_sent
 
-        room = @config.send_buffer_size - send.buffered
+        room = room(send)
         return 0 if room <= 0
         count = Math.min(room, slice.size)
         send.write(slice[0, count])
@@ -161,6 +162,44 @@ module QUIC
         wake
         count
       end
+    end
+
+    private def room(send : SendBuffer) : Int32
+      Math.min(@config.send_buffer_size - send.unsent, @config.send_window_size - send.buffered)
+    end
+
+    # Wakes who waits to write, once it is worth it.
+    private def notify_room(stream : Stream, send : SendBuffer) : Nil
+      stream.notify_writable if room(send) >= Math.max(@config.send_buffer_size // 2, 1)
+    end
+
+    # Whether everything written, the end included, was sent at least once.
+    # :nodoc:
+    def stream_sent?(stream : Stream) : Bool
+      synchronize do
+        send = stream.send || return true
+        return true if stream.reset_sent || send.sent_all?
+        raise closed_error unless open?
+        false
+      end
+    end
+
+    # Bytes sent since the last call: the stream's own when its flow control
+    # window holds it back, the connection's when it waits for its turn.
+    # :nodoc:
+    def stream_progress(stream : Stream) : UInt64
+      synchronize do
+        send = stream.send || return 0_u64
+        moved = send.blocked?(stream.send_limit) ? send.sent - stream.sent_seen : @sent_data - stream.data_sent_seen
+        stream.sent_seen = send.sent
+        stream.data_sent_seen = @sent_data
+        moved
+      end
+    end
+
+    # :nodoc:
+    def stream_prioritize(stream : Stream, urgency : Int32, whole : Bool) : Nil
+      synchronize { @sendable.move(stream, urgency, whole) }
     end
 
     # :nodoc:
@@ -239,8 +278,11 @@ module QUIC
       end
 
       recv = stream.recv || return
-      if recv.final_size.nil? && stream.recv_limit - recv.read_offset < @config.max_stream_data // 2
-        stream.recv_limit = recv.read_offset + @config.max_stream_data
+      if recv.final_size.nil? && stream.recv_limit - recv.read_offset < stream.recv_window // 2
+        widest = @config.max_data // 4 * 3
+        stream.recv_window = Math.min(stream.recv_window * 2, widest) if stream.waited? && stream.recv_window < widest
+        stream.waited = false
+        stream.recv_limit = recv.read_offset + stream.recv_window
         unless stream.limit_dirty?
           stream.limit_dirty = true
           @dirty << stream
@@ -251,9 +293,7 @@ module QUIC
     end
 
     private def enqueue(stream : Stream) : Nil
-      return if stream.queued?
-      stream.queued = true
-      @sendable << stream
+      @sendable.push(stream)
     end
 
     # ------------------------------------------------------------ the frames
@@ -417,8 +457,10 @@ module QUIC
         @spaces[space_id.value].crypto_send.acked(sent.offset, sent.size, false)
       when Recovery::StreamRange
         stream = @streams[sent.stream_id]? || return
-        stream.send.try(&.acked(sent.offset, sent.size, sent.fin))
-        stream.notify_writable
+        if send = stream.send
+          send.acked(sent.offset, sent.size, sent.fin)
+          send.flushed? ? stream.notify_writable : notify_room(stream, send)
+        end
         remove_if_done(stream)
       when Frame::ResetStream
         stream = @streams[sent.stream_id]? || return

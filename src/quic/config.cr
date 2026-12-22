@@ -10,15 +10,19 @@ module QUIC
     # Bytes the peer may send on all streams together before this endpoint
     # reads some: the receive window of the connection.
     property max_data : UInt64 = 1_048_576_u64
-    # The receive window of one stream.
+    # The receive window of one stream. It grows, up to three quarters of
+    # `max_data`, while the stream is read faster than the data comes.
     property max_stream_data : UInt64 = 262_144_u64
     # Streams the peer may have open at once.
     property max_streams_bidi : UInt64 = 100_u64
     property max_streams_uni : UInt64 = 16_u64
     # How long an acknowledgement may wait for a second packet.
     property max_ack_delay : Time::Span = 25.milliseconds
-    # Bytes a stream holds, unacknowledged, before a write waits.
+    # Bytes written to a stream and not sent yet, before a write waits.
     property send_buffer_size : Int32 = 262_144
+    # Bytes a stream holds at most until they are acknowledged, sent or not. A
+    # download gets no faster than this in a round trip.
+    property send_window_size : Int32 = 4_194_304
     # Handshake data held out of order, per encryption level.
     property crypto_buffer_size : Int32 = 65_536
 
@@ -34,7 +38,8 @@ module QUIC
       params.max_ack_delay = max_ack_delay.total_milliseconds.to_u64
       params.max_udp_payload_size = Connection::MAX_UDP_PAYLOAD_SIZE.to_u64
       params.active_connection_id_limit = Connection::PEER_CID_LIMIT.to_u64
-      # this endpoint does not follow a peer that changes address
+      # a peer whose address changes under it is followed; it must not do so on
+      # purpose, or its next address could be another server behind a balancer
       params.disable_active_migration = true
       params
     end

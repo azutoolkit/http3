@@ -11,6 +11,10 @@ module HTTP3
     GOAWAY       = 0x07_u64
     MAX_PUSH_ID  = 0x0d_u64
 
+    # RFC 9218, section 7.2: for a request, and for a push.
+    PRIORITY_UPDATE      = 0xf0700_u64
+    PRIORITY_UPDATE_PUSH = 0xf0701_u64
+
     # Frame types of HTTP/2 that have no meaning in HTTP/3: receiving one is
     # an error (RFC 9114, section 7.2.8).
     HTTP2_ONLY = {0x02_u64, 0x06_u64, 0x08_u64, 0x09_u64}

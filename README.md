@@ -46,10 +46,33 @@ windows, requests per connection, field section size, a deadline for request hea
 a budget for frames and streams that carry no request, connections served at once. Address validation (Retry) is
 used once many handshakes are in progress, or always (`server.quic.retry`).
 
+`HTTP3::Config#min_transfer_rate` (1024 bytes a second, 0 turns it off) ends requests of clients that send a body or
+take a response slower than that, once `read_timeout` or `write_timeout` is used up. A response that only waits
+for more urgent ones is not slow.
+
+## Performance
+
+* **Socket buffers.** All connections share one UDP socket, and what its buffer can't hold is lost. The server asks for
+  7.5 MB and logs a warning when the system gives less. On Linux:
+
+  ```
+  net.core.rmem_max = 7500000
+  net.core.wmem_max = 7500000
+  ```
+
+* **Sending.** Packets are paced over the round trip, congestion control is NewReno with HyStart++, and up to 4 MiB may
+  be in flight on a connection. On Linux 4.18 or newer, datagrams go to the kernel in groups (UDP GSO).
+* **Priorities** (RFC 9218): the `Priority` header and `PRIORITY_UPDATE` frames decide which response is sent first. They
+  are ignored on requests a proxy forwarded, so that one client of the proxy can't go before the others.
+* `HTTP3::Response#early_hints` sends a 103 response.
+
 ## What is not implemented
 
 * 0-RTT: never accepted (replayable).
-* Connection migration: announced as disabled; a client whose address changes opens a new connection.
+* Deliberate connection migration: announced as disabled. A client whose address changes under it (a NAT gave it another
+  port) is followed, once it sends something, and has to answer from the new address before it gets more than
+  three times what it sent. One that only waits for data when that happens can't be found, until it sends again.
+* Loss-tolerant congestion control (CUBIC, BBR) and path MTU discovery: packets have 1200 bytes.
 * ECN, DATAGRAM frames, QUIC version 2.
 * QPACK's dynamic table: this endpoint announces a capacity of zero and encodes with the static table and Huffman
   coding, which RFC 9204 allows.
@@ -58,7 +81,7 @@ used once many handshakes are in progress, or always (`server.quic.retry`).
 ## Conformance
 
 * `crystal spec`: RFC 9001 Appendix A and RFC 9000 Appendix A vectors, a client and a server joined by a link that
-  loses, reorders, repeats and corrupts datagrams, the server over real sockets, the HTTP/3 rules one by one.
+  loses, reorders, repeats and corrupts datagrams, clients whose address changes or is forged, the server over real sockets, the HTTP/3 rules one by one.
 * [h3spec](https://github.com/kazu-yamamoto/h3spec) 0.1.15, with and without Retry: every case passes except the
   one that needs 0-RTT, which h3spec skips. `script/conformance.sh` runs it.
 * Interoperates with aioquic 1.x and with curl (ngtcp2 and nghttp3): requests, large uploads and downloads,
