@@ -183,7 +183,8 @@ if QUIC::TLS.available?
           end
           data = random.random_bytes(50_000)
           begin
-            pair.run_until(2000) { pair.client.handshake_confirmed? && pair.server.handshake_confirmed? || !pair.client.open? }
+            # without a round trip time the client probes every millisecond: that takes many rounds
+            pair.run_until(20_000) { pair.client.handshake_confirmed? && pair.server.handshake_confirmed? || !pair.client.open? }
             next unless pair.client.open? && pair.server.open?
             stream = pair.client.open_stream
             stream.write_available(data[0, 1])
@@ -592,6 +593,25 @@ if QUIC::TLS.available?
         pair.client.close_error.not_nil!.message.should eq("idle timeout")
       end
 
+      it "stays open while something waits for this endpoint, and the peer answers" do
+        pair = Pair.connected
+        pair.server.keep_alive = true
+        pair.pass(2.minutes)
+        pair.client.open?.should be_true
+        pair.server.open?.should be_true
+        pair.server.keep_alive = false
+        pair.pass(61.seconds)
+        pair.server.closed?.should be_true
+      end
+
+      it "closes all the same when the peer is gone" do
+        pair = Pair.connected
+        pair.server.keep_alive = true
+        pair.filter = ->(_datagram : Bytes, _to_server : Bool) { [] of Bytes }
+        pair.pass(61.seconds)
+        pair.server.closed?.should be_true
+      end
+
       it "uses the shorter of the two idle timeouts" do
         short = QUIC::Config.new
         short.max_idle_timeout = 5.seconds
@@ -672,7 +692,304 @@ if QUIC::TLS.available?
       end
     end
 
+    describe "a peer whose address changes" do
+      home = Socket::IPAddress.new("192.0.2.1", 1000)
+      other_port = Socket::IPAddress.new("192.0.2.1", 2000)
+      other_host = Socket::IPAddress.new("198.51.100.7", 1000)
+
+      connected = -> do
+        pair = Pair.new
+        pair.client_address = home
+        pair.run_until { pair.client.handshake_confirmed? && pair.server.handshake_confirmed? }
+        pair
+      end
+      # a response under way
+      download = ->(pair : Pair) do
+        stream = pair.client.open_stream
+        stream.write("go".to_slice)
+        pair.flush
+        {pair.server.accept?.not_nil!, stream}
+      end
+      lose_all = ->(_datagram : Bytes, _to_server : Bool) { [] of Bytes }
+      altered = ->(datagram : Bytes) do
+        copy = datagram.dup
+        copy[copy.size - 1] ^= 1
+        copy
+      end
+
+      it "is followed to another port, and keeps what the path taught" do
+        pair = connected.call
+        peer, stream = download.call(pair)
+        data = Random.new(1).random_bytes(200_000)
+        transfer(pair, peer, stream, data).should eq(data)
+        window = pair.server.recovery.congestion_window
+        window.should be > QUIC::Recovery::INITIAL_WINDOW
+
+        pair.client_address = other_port
+        pair.client.inject(QUIC::Frame::Ping.new)
+        pair.flush
+        pair.server.remote_address.should eq(other_port)
+        pair.server.recovery.congestion_window.should be >= window
+        # one challenge, to see whether the client is still at the old one
+        pair.astray.should eq(1200)
+      end
+
+      it "starts over with the path to another host" do
+        pair = connected.call
+        peer, stream = download.call(pair)
+        data = Random.new(1).random_bytes(200_000)
+        transfer(pair, peer, stream, data).should eq(data)
+
+        pair.client_address = other_host
+        pair.client.inject(QUIC::Frame::Ping.new)
+        pair.flush
+        pair.server.remote_address.should eq(other_host)
+        pair.server.recovery.congestion_window.should eq(QUIC::Recovery::INITIAL_WINDOW)
+      end
+
+      it "gets the rest of a response" do
+        pair = connected.call
+        peer, stream = download.call(pair)
+        first = Random.new(1).random_bytes(100_000)
+        peer.write_available(first)
+        pair.server.transmit(pair.now) # lost
+        pair.client_address = other_host
+        pair.client.inject(QUIC::Frame::Ping.new)
+        received = IO::Memory.new
+        pair.run_until { received.write(read_all(stream)); received.size >= first.size }
+        received.to_slice.should eq(first)
+      end
+
+      it "gets three times what it sent, at most, until it answers" do
+        pair = connected.call
+        peer, _ = download.call(pair)
+        # whoever sends from there does not answer
+        pair.client.inject(QUIC::Frame::Ping.new)
+        ping = pair.client.transmit(pair.now).not_nil!
+        peer.write_available(Bytes.new(100_000))
+        pair.server.receive(ping.dup, pair.now, other_host)
+        sent = 0
+        while datagram = pair.server.transmit(pair.now)
+          sent += datagram.size if pair.server.destination == other_host
+        end
+        sent.should be > 0
+        sent.should be <= ping.size * 3
+        pair.server.remote_address.should eq(home)
+      end
+
+      it "is found again where it was, when the packet was sent on by someone else" do
+        pair = connected.call
+        peer, stream = download.call(pair)
+        pair.client.inject(QUIC::Frame::Ping.new)
+        ping = pair.client.transmit(pair.now).not_nil!
+        pair.server.receive(ping.dup, pair.now, other_host)
+        data = Random.new(1).random_bytes(200_000)
+        start = pair.now
+        transfer(pair, peer, stream, data).should eq(data)
+        (pair.now - start).should be < 1.second
+        pair.server.remote_address.should eq(home)
+      end
+
+      it "is looked for at the last address, when the new one never answers" do
+        pair = connected.call
+        pair.client.inject(QUIC::Frame::Ping.new)
+        ping = pair.client.transmit(pair.now).not_nil!
+        pair.server.receive(ping.dup, pair.now, other_host)
+        pair.filter = lose_all
+        pair.pass(10.seconds)
+        pair.filter = nil
+        peer = pair.server.open_stream
+        peer.write_available("hello".to_slice)
+        pair.server.transmit(pair.now)
+        pair.server.destination.should eq(home)
+      end
+
+      it "is not followed by a packet that is altered, repeated or late" do
+        pair = connected.call
+        pair.client.inject(QUIC::Frame::Ping.new)
+        late = pair.client.transmit(pair.now).not_nil!
+        pair.client.inject(QUIC::Frame::Ping.new)
+        newest = pair.client.transmit(pair.now).not_nil!
+        pair.server.receive(altered.call(newest), pair.now, other_host)
+        pair.server.receive(newest.dup, pair.now, home)
+        pair.server.receive(newest.dup, pair.now, other_host)
+        pair.server.receive(late.dup, pair.now, other_host)
+        while pair.server.transmit(pair.now)
+          pair.server.destination.should eq(home)
+        end
+      end
+
+      it "is not followed by a packet that only probes the path, but answered there" do
+        pair = connected.call
+        pair.pass(1.second)
+        pair.client.inject(QUIC::Frame::PathChallenge.new(Bytes.new(8, 7_u8)))
+        probe = pair.client.transmit(pair.now).not_nil!
+        pair.server.receive(probe.dup, pair.now, other_host)
+        answer = pair.server.transmit(pair.now).not_nil!
+        pair.server.destination.should eq(other_host)
+        answer.size.should be <= probe.size
+        peer = pair.server.open_stream
+        peer.write_available("hello".to_slice)
+        pair.server.transmit(pair.now)
+        pair.server.destination.should eq(home)
+      end
+
+      it "is not followed before the handshake is confirmed" do
+        pair = Pair.new
+        pair.client_address = home
+        first = pair.client.transmit(pair.now).not_nil!
+        config = QUIC::Config.new
+        header = QUIC::Packet.parse(first, 8)
+        server = QUIC::Connection.server(config, TestTLS.server_context, pair.now,
+          scid: QUIC::ConnectionID.random(8), dcid: header.scid, initial_dcid: header.dcid)
+        server.remote_address = home
+        server.receive(first.dup, pair.now, other_host)
+        server.transmit(pair.now).should be_nil
+        server.receive(first.dup, pair.now, home)
+        server.transmit(pair.now).should_not be_nil
+      end
+    end
+
+    describe "sending" do
+      it "has more in flight than waits to be sent" do
+        config = QUIC::Config.new
+        config.send_buffer_size = 20_000
+        pair = Pair.connected(config)
+        stream = pair.client.open_stream
+        written = stream.write_available(Bytes.new(100_000))
+        written.should eq(20_000)
+        pair.client.transmit(pair.now)
+        # room for what left, though nothing is acknowledged
+        stream.write_available(Bytes.new(100_000)).should be > 1000
+      end
+
+      it "spreads a window over the round trip" do
+        pair = Pair.connected
+        pair.pass(1.second)
+        stream = pair.client.open_stream
+        stream.write_available(Bytes.new(200_000))
+        # what the client sends takes 50 ms to be acknowledged
+        sent = 0
+        10.times do
+          acks = [] of Bytes
+          while datagram = pair.client.transmit(pair.now)
+            sent += 1
+            pair.server.receive(datagram.dup, pair.now)
+          end
+          while datagram = pair.server.transmit(pair.now)
+            acks << datagram
+          end
+          pair.now += 50.milliseconds
+          acks.each { |ack| pair.client.receive(ack.dup, pair.now) }
+          pair.client.handle_timeout(pair.now)
+        end
+        burst = 0
+        while pair.client.transmit(pair.now)
+          burst += 1
+        end
+        pair.client.recovery.congestion_window.should be > 20 * 1200
+        burst.should be <= 13
+        pair.client.timeout(pair.now).not_nil!.should be < pair.now + 50.milliseconds
+      end
+
+      it "sends urgent streams first, and whole ones one after the other" do
+        pair = Pair.connected
+        streams = Array.new(5) { pair.client.open_stream }
+        streams[0].prioritize(5, whole: false)
+        streams[1].prioritize(2, whole: true)
+        streams[2].prioritize(2, whole: true)
+        streams[3].prioritize(0, whole: false)
+        streams[4].prioritize(0, whole: false)
+        streams.each { |stream| stream.write_available(Bytes.new(30_000)); stream.close_write }
+        # in the order they end
+        order = [] of UInt64
+        peers = [] of QUIC::Stream
+        until order.size == 5
+          datagram = pair.client.transmit(pair.now)
+          pair.server.receive(datagram, pair.now) if datagram
+          while peer = pair.server.accept?
+            peers << peer
+          end
+          peers.each { |peer| order << peer.id if !order.includes?(peer.id) && (read_all(peer); peer.read_available(Bytes.new(1)) == 0) }
+          next if datagram
+          if answer = pair.server.transmit(pair.now)
+            pair.client.receive(answer, pair.now)
+          else
+            pair.advance
+          end
+        end
+        order.should eq([streams[3], streams[4], streams[1], streams[2], streams[0]].map(&.id))
+      end
+
+      it "takes turns between a whole stream and those that share" do
+        queue = QUIC::SendQueue.new
+        pair = Pair.connected
+        whole, first, second = Array.new(3) { pair.client.open_stream }
+        whole.set_priority(3, true)
+        {whole, first, second}.each { |stream| queue.push(stream) }
+        turns = Array.new(6) { queue.shift?.not_nil!.tap { |stream| queue.again(stream) } }
+        turns.should eq([whole, first, whole, second, whole, first])
+      end
+    end
+
+    describe "receiving" do
+      it "opens a wider window to a stream that is read as fast as it comes" do
+        pair = Pair.connected
+        stream = pair.client.open_stream
+        stream.write_available(Bytes.new(1))
+        pair.flush
+        peer = pair.server.accept?.not_nil!
+        peer.recv_window.should eq(262_144)
+        data = Random.new(3).random_bytes(3_000_000)
+        transfer(pair, stream, peer, data).size.should eq(data.size + 1)
+        peer.recv_window.should eq(786_432)
+      end
+
+      it "keeps the window of a stream whose reader is slow" do
+        pair = Pair.connected
+        stream = pair.client.open_stream
+        stream.write_available(Bytes.new(1))
+        pair.flush
+        peer = pair.server.accept?.not_nil!
+        buffer = Bytes.new(100_000)
+        20.times do
+          stream.write_available(Bytes.new(262_144))
+          pair.pass(100.milliseconds)
+          peer.read_available(buffer)
+        end
+        peer.recv_window.should eq(262_144)
+      end
+    end
+
     describe "key update" do
+      it "still reads what was sent with the keys before" do
+        pair = Pair.connected
+        stream = pair.client.open_stream
+        stream.write("first".to_slice)
+        pair.pass(1.second)
+        peer = pair.server.accept?.not_nil!
+        read_all(peer)
+
+        stream.write("in flight".to_slice)
+        in_flight = pair.client.transmit(pair.now).not_nil!
+        pair.server.inject(QUIC::Frame::Ping.new)
+        pair.server.update_keys!.should be_true
+        pair.server.transmit(pair.now)
+        pair.server.receive(in_flight, pair.now)
+        String.new(read_all(peer)).should eq("in flight")
+      end
+
+      it "refuses an update before the last one was answered" do
+        pair = Pair.connected
+        pair.pass(1.second)
+        2.times do
+          pair.client.force_key_update
+          pair.client.inject(QUIC::Frame::Ping.new)
+          pair.server.receive(pair.client.transmit(pair.now).not_nil!, pair.now)
+        end
+        pair.server.close_error.not_nil!.code.should eq(QUIC::TransportError::Code::KEY_UPDATE_ERROR.value)
+      end
+
       it "follows the peer's update and keeps carrying data" do
         pair = Pair.connected
         stream = pair.client.open_stream

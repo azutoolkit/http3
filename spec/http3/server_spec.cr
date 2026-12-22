@@ -113,6 +113,22 @@ if HTTP3::Server.available?
         end
       end
 
+      it "sends early hints before the response" do
+        H3Spec.with_client do |client|
+          stream = client.stream
+          stream.write(H3Client.headers(H3Client.fields("GET", "/hints")))
+          stream.close_write
+          sections = [] of Array({String, String})
+          while type = W.varint?(stream)
+            payload = Bytes.new(W.varint(stream).to_i)
+            stream.read_fully(payload)
+            sections << QPACK::Decoder.decode(payload, 65_536) if type == W::HEADERS
+          end
+          sections.map(&.first).should eq([{":status", "103"}, {":status", "103"}, {":status", "200"}])
+          sections[1].should contain({"link", "</1.css>; rel=preload"})
+        end
+      end
+
       it "answers 500 when the handler raises" do
         H3Spec.with_client do |client|
           client.request("GET", "/boom").status.should eq(500)
@@ -286,6 +302,193 @@ if HTTP3::Server.available?
           rescue IO::Error | QUIC::Error
           end
           client.reset_code(stream).should eq(HTTP3::Code::REQUEST_REJECTED)
+        end
+      end
+    end
+
+    describe "slow clients" do
+      slow = -> do
+        config = HTTP3::Config.new
+        config.read_timeout = config.write_timeout = 300.milliseconds
+        config
+      end
+
+      it "gives up on a body that comes a byte at a time" do
+        H3Spec.with_client(slow.call) do |client|
+          stream = client.stream
+          stream.write(H3Client.headers(H3Client.fields("POST", "/read-error")))
+          spawn do
+            100.times do
+              stream.write(H3Client.data("x"))
+              sleep 50.milliseconds
+            end
+          rescue IO::Error | QUIC::Error
+          end
+          started = Time.instant
+          client.read(stream).text.should contain("error")
+          (Time.instant - started).should be < 2.seconds
+        end
+      end
+
+      it "waits for any byte when there is no minimum rate" do
+        config = slow.call
+        config.min_transfer_rate = 0
+        H3Spec.with_client(config) do |client|
+          stream = client.stream
+          stream.write(H3Client.headers(H3Client.fields("POST", "/echo")))
+          20.times do
+            stream.write(H3Client.data("x"))
+            sleep 50.milliseconds
+          end
+          stream.close_write
+          client.read(stream).text.should eq("x" * 20)
+        end
+      end
+
+      it "gives up on a client that does not take the response" do
+        small = QUIC::Config.new
+        small.max_stream_data = 20_000_u64
+        H3Spec.with_server(slow.call) do |port|
+          client = H3Client.new(port, config: small)
+          stream = client.stream
+          stream.write(H3Client.headers(H3Client.fields("GET", "/big?n=100")))
+          stream.close_write
+          started = Time.instant
+          # a little now and then keeps the stream moving, not fast enough
+          buffer = Bytes.new(16)
+          expect_raises(QUIC::StreamError) do
+            loop do
+              stream.read_fully(buffer)
+              sleep 20.milliseconds
+              raise "still served" if Time.instant - started > 4.seconds
+            end
+          end
+          client.request("GET", "/").status.should eq(200)
+        ensure
+          client.try(&.close)
+        end
+      end
+
+      it "gives up on a client that does not take the end of a small response" do
+        small = QUIC::Config.new
+        small.max_stream_data = 100_u64
+        H3Spec.with_server(slow.call) do |port|
+          client = H3Client.new(port, config: small)
+          stream = client.stream
+          stream.write(H3Client.headers(H3Client.fields("GET", "/big?n=1")))
+          stream.close_write
+          sleep 1.second
+          expect_raises(QUIC::StreamError) { client.read(stream) }
+        ensure
+          client.try(&.close)
+        end
+      end
+
+      it "keeps the connection of a client that waits for a slow handler" do
+        config = HTTP3::Config.new
+        config.quic.max_idle_timeout = 400.milliseconds
+        H3Spec.with_client(config) do |client|
+          client.request("GET", "/slow?ms=1500").text.should eq("slow")
+        end
+      end
+
+      it "resets a request the client gave up on, instead of answering it" do
+        H3Spec.with_client do |client|
+          stream = client.stream
+          stream.write(H3Client.headers(H3Client.fields("POST", "/echo")))
+          stream.write(H3Client.data("some"))
+          stream.flush_acknowledged(2.seconds)
+          stream.reset(HTTP3::Code::REQUEST_CANCELLED.value)
+          client.reset_code(stream).should eq(HTTP3::Code::REQUEST_CANCELLED)
+        end
+      end
+    end
+
+    describe "priorities" do
+      update = ->(id : Int32, value : String) { W.frame(W::PRIORITY_UPDATE, cat(varints(id), value.to_slice)) }
+      # Asks for two large responses at once. Returns how many bytes of the
+      # first had come when the second was over.
+      race = ->(client : H3Client, first : String?, second : String?, extra : Array({String, String})) do
+        streams = {first, second}.map do |priority|
+          headers = extra.dup
+          headers << {"priority", priority} if priority
+          stream = client.stream
+          stream.write(H3Client.headers(H3Client.fields("GET", "/big?n=60", extra: headers)))
+          stream.close_write
+          stream
+        end
+        counts = [0, 0]
+        done = Channel(Int32).new(2)
+        streams.each_with_index do |stream, i|
+          spawn do
+            buffer = Bytes.new(16_384)
+            while (count = stream.read(buffer)) > 0
+              counts[i] += count
+            end
+            done.send(i)
+          end
+        end
+        winner = done.receive
+        behind = counts[1 - winner]
+        done.receive
+        {winner, behind}
+      end
+
+      it "sends the more urgent response first" do
+        H3Spec.with_client do |client|
+          winner, behind = race.call(client, "u=6", "u=1", [] of {String, String})
+          winner.should eq(1)
+          behind.should be < 700_000
+        end
+      end
+
+      it "does not let one client of a proxy go before the others" do
+        H3Spec.with_client do |client|
+          _, behind = race.call(client, "u=7, i", "u=0, i", [{"via", "2 proxy"}])
+          behind.should be > 700_000
+        end
+      end
+
+      it "takes a priority from the control stream, before and after the request" do
+        H3Spec.with_client do |client|
+          client.control.write(update.call(0, "u=7"))
+          client.control.write(update.call(4, "u=0"))
+          client.control.flush_acknowledged(2.seconds)
+          race.call(client, "u=0", "u=7", [] of {String, String})[0].should eq(1)
+          client.control.write(update.call(0, "u=1"))
+          client.request("GET", "/").status.should eq(200)
+        end
+      end
+
+      {
+        "a push"                             => {W.frame(W::PRIORITY_UPDATE_PUSH, Bytes[0]), HTTP3::Code::ID_ERROR},
+        "a stream the client can't open yet" => {W.frame(W::PRIORITY_UPDATE, varints(4000)), HTTP3::Code::ID_ERROR},
+        "a stream that carries no request"   => {W.frame(W::PRIORITY_UPDATE, varints(2)), HTTP3::Code::ID_ERROR},
+        "nothing"                            => {W.frame(W::PRIORITY_UPDATE, Bytes.empty), HTTP3::Code::FRAME_ERROR},
+      }.each do |what, (bytes, code)|
+        it "closes the connection on a PRIORITY_UPDATE for #{what}" do
+          H3Spec.with_client do |client|
+            client.control.write(bytes)
+            client.closed_with.should eq(code)
+          end
+        end
+      end
+
+      it "closes the connection on a PRIORITY_UPDATE on a request stream" do
+        H3Spec.with_client do |client|
+          stream = client.stream
+          stream.write(update.call(0, "u=1"))
+          client.closed_with.should eq(HTTP3::Code::FRAME_UNEXPECTED)
+        end
+      end
+
+      it "closes a connection that floods it with PRIORITY_UPDATE frames" do
+        H3Spec.with_client do |client|
+          spawn do
+            20_000.times { client.control.write(update.call(0, "u=1")) }
+          rescue IO::Error | QUIC::Error
+          end
+          client.closed_with.should eq(HTTP3::Code::EXCESSIVE_LOAD)
         end
       end
     end

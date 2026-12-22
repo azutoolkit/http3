@@ -27,6 +27,11 @@ module QUIC
       @size
     end
 
+    # Bytes never sent.
+    def unsent : Int32
+      (written - @sent).to_i32
+    end
+
     def write(bytes : Bytes) : Nil
       raise ArgumentError.new("write after the end of the stream") if @finished
       return if bytes.empty?
@@ -116,6 +121,11 @@ module QUIC
     # Whether everything, the end included, was acknowledged.
     def complete? : Bool
       @finished && @fin_acked && @size == 0
+    end
+
+    # Whether everything, the end included, was sent, and nothing was lost.
+    def sent_all? : Bool
+      @finished && !@fin_pending && @pending.empty?
     end
 
     # Whether everything written was acknowledged.

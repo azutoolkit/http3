@@ -33,6 +33,7 @@ module QUIC
     MAX_DATAGRAM_SIZE     = 1200
     INITIAL_WINDOW        = 10 * MAX_DATAGRAM_SIZE
     MINIMUM_WINDOW        = 2 * MAX_DATAGRAM_SIZE
+    MAXIMUM_WINDOW        = 4 * 1024 * 1024
     PERSISTENT_CONGESTION = 3
     # The probe timeout doubles at most this many times: about a minute at
     # the initial RTT, by which time the idle timeout has closed the connection.
@@ -77,6 +78,8 @@ module QUIC
     getter congestion_window : Int32 = INITIAL_WINDOW
     getter slow_start_threshold : Int32 = Int32::MAX
     getter bytes_in_flight : Int32 = 0
+    getter pacer = Pacer.new
+    @slow_start = SlowStart.new
     getter pto_count : Int32 = 0
 
     # The peer's max_ack_delay.
@@ -99,6 +102,37 @@ module QUIC
       @bytes_in_flight + size <= @congestion_window
     end
 
+    # When a packet the congestion window allows may leave; nil: now.
+    def paced_until(now : Time::Instant) : Time::Instant?
+      @pacer.next_departure(now, rate)
+    end
+
+    # Bytes a second: somewhat more than a window each round trip, so that it
+    # is acknowledgements that hold a sender back, and twice that while the
+    # window doubles.
+    private def rate : Float64
+      gain = @congestion_window < @slow_start_threshold && !@slow_start.conservative? ? 2.0 : 1.25
+      gain * @congestion_window / Math.max(@smoothed_rtt, GRANULARITY / 10).total_seconds
+    end
+
+    # Forgets what the path taught, as the peer is reached over another
+    # (RFC 9000, section 9.4). Returns the packets sent over the old one:
+    # whether they arrive says nothing about the new one.
+    def reset_path(now : Time::Instant) : Array(SentPacket)
+      packets = discard(Space::Application)
+      @congestion_window = INITIAL_WINDOW
+      @slow_start_threshold = Int32::MAX
+      @recovery_start = nil
+      @rtt_sample = false
+      @first_rtt_sample = nil
+      @latest_rtt = @min_rtt = Time::Span.zero
+      @smoothed_rtt = INITIAL_RTT
+      @rttvar = INITIAL_RTT / 2
+      @pacer = Pacer.new
+      @slow_start = SlowStart.new
+      packets
+    end
+
     def ack_eliciting_in_flight? : Bool
       @spaces.any? { |space| space.ack_eliciting_in_flight > 0 }
     end
@@ -109,6 +143,7 @@ module QUIC
       return unless packet.in_flight?
 
       @bytes_in_flight += packet.size
+      @pacer.sent(packet.size, packet.time, rate)
       if packet.ack_eliciting?
         state.last_ack_eliciting = packet.time
         state.ack_eliciting_in_flight += 1
@@ -137,11 +172,16 @@ module QUIC
       newest = acked.last
       if newest.number == ack.largest && acked.any?(&.ack_eliciting?)
         update_rtt(now - newest.time, ack_delay, space, now)
+        # only the first time: later there is a threshold to stop at
+        if space.application? && @slow_start_threshold == Int32::MAX && @slow_start.sample(@latest_rtt, ack.largest, next_number)
+          @slow_start_threshold = @congestion_window
+        end
       end
 
+      grow = window_used?
       acked.each do |packet|
         state.sent.delete(packet.number)
-        on_packet_acked(state, packet)
+        on_packet_acked(state, packet, grow)
       end
 
       lost = detect_lost(space, now)
@@ -180,9 +220,18 @@ module QUIC
       @smoothed_rtt = @smoothed_rtt * 0.875 + adjusted * 0.125
     end
 
-    private def on_packet_acked(state : SpaceState, packet : SentPacket) : Nil
+    # Whether the window is what held the sender back. One that is not used
+    # was not tested either, and must not grow (RFC 9002, section 7.8).
+    private def window_used? : Bool
+      return @bytes_in_flight >= @congestion_window // 2 if @congestion_window < @slow_start_threshold
+      # pacing keeps some of it back
+      @bytes_in_flight >= Math.max(@congestion_window // 2, @congestion_window // 4 * 3 - Pacer::BURST)
+    end
+
+    private def on_packet_acked(state : SpaceState, packet : SentPacket, grow : Bool) : Nil
       return unless packet.in_flight?
       remove_from_flight(state, packet)
+      return unless grow
 
       # no growth for packets sent before the last congestion event
       if start = @recovery_start
@@ -190,10 +239,11 @@ module QUIC
       end
 
       if @congestion_window < @slow_start_threshold
-        @congestion_window += packet.size
+        @congestion_window += @slow_start.conservative? ? packet.size // 4 : packet.size
       else
         @congestion_window += Math.max(1, MAX_DATAGRAM_SIZE * packet.size // @congestion_window)
       end
+      @congestion_window = Math.min(@congestion_window, MAXIMUM_WINDOW)
     end
 
     private def remove_from_flight(state : SpaceState, packet : SentPacket) : Nil

@@ -1,5 +1,6 @@
 require "./config"
 require "./stream"
+require "./send_queue"
 
 module QUIC
   # One QUIC connection, client or server side (RFC 9000).
@@ -63,12 +64,16 @@ module QUIC
     getter? handshake_complete : Bool = false
     getter? handshake_confirmed : Bool = false
     getter? address_validated : Bool
+    # The peer's address and this endpoint's, when the connection runs over
+    # a socket. The peer showed that it receives there: while a new address is
+    # being checked, this is still the one before.
+    getter remote_address : Socket::IPAddress?
+    property local_address : Socket::IPAddress?
+    # Whether the peer is asked for a sign of life before the idle timeout,
+    # because something waits for this endpoint.
+    getter? keep_alive : Bool = false
     # Called, outside the calls of the driver, when there is something to
     # send: a stream was written, opened, reset.
-    # The peer's address and this endpoint's, when the connection runs over
-    # a socket.
-    property remote_address : Socket::IPAddress?
-    property local_address : Socket::IPAddress?
     property on_wake : Proc(Nil)?
     # Called with a connection ID given out (true) or retired (false).
     property on_connection_id : Proc(ConnectionID, Bool, Nil)?
@@ -189,14 +194,19 @@ module QUIC
       synchronize { @streams.each_value.all?(&.delivered?) }
     end
 
+    # How many bidirectional streams the peer may have opened so far.
+    def stream_limit : UInt64
+      synchronize { @max_peer_bidi }
+    end
+
     def alpn_protocol : String?
       @tls.alpn_protocol
     end
 
     # ------------------------------------------------------------- receiving
 
-    # Takes a datagram from the peer.
-    def receive(datagram : Bytes, now : Time::Instant) : Nil
+    # Takes a datagram from the peer, that came from the address *from*.
+    def receive(datagram : Bytes, now : Time::Instant, from : Socket::IPAddress? = nil) : Nil
       synchronize do
         case @state
         when .closed?, .draining?
@@ -208,7 +218,13 @@ module QUIC
           return
         end
 
-        @bytes_received += datagram.size
+        @elsewhere = from == @peer ? nil : from
+        if @elsewhere
+          # the address can't change before the handshake is confirmed
+          return unless server? && handshake_confirmed?
+        else
+          arrived(datagram.size, now)
+        end
         begin
           receive_packets(datagram, now)
         rescue ex : TransportError
@@ -275,7 +291,13 @@ module QUIC
         discard_space(Space::Initial)
       end
 
+      newest = space.acks.largest.try { |largest| opened.number > largest }
+      @probing = true
       ack_eliciting = receive_frames(space_id, opened.payload, header, now)
+      if (address = @elsewhere) && open?
+        @path_response_size = datagram_size
+        follow(address, datagram_size, now) if newest && !@probing
+      end
       space.acks.received(opened.number, ack_eliciting, now, space_id.application? ? @config.max_ack_delay : nil)
 
       @idle_deadline = now + idle_period
@@ -304,7 +326,12 @@ module QUIC
         return nil
       end
 
-      update_keys(opened.number) if update
+      if update
+        # the peer must not update again before it saw this endpoint use the
+        # keys of the current phase (RFC 9001, section 6.2)
+        raise TransportError.key_update_error("key update before the last one was answered") if @rx_previous && @phase_sent == 0
+        update_keys(opened.number)
+      end
       if header.type.one_rtt?
         first_received = @phase_first_received
         @phase_first_received = opened.number if first_received.nil? || opened.number < first_received
@@ -324,12 +351,11 @@ module QUIC
       number = Packet.decode_number(space.acks.largest, truncated, number_size * 8)
 
       first_received = @phase_first_received
-      if (previous = @rx_previous) && first_received && number < first_received
+      # nothing came with the current keys yet, or this was sent before what did
+      if (previous = @rx_previous) && (first_received.nil? || number < first_received)
         return {previous, false}
       end
 
-      # the peer may not update again before it saw this endpoint use the
-      # keys of the current phase
       return nil unless handshake_confirmed?
       @rx_next ||= current.next
       {@rx_next.not_nil!, true}
@@ -406,6 +432,7 @@ module QUIC
     end
 
     private def receive_frame(space : Space, frame : Frame, header : Packet::Header, now : Time::Instant) : Nil
+      @probing = false unless frame.is_a?(Frame::Padding | Frame::PathChallenge | Frame::PathResponse | Frame::NewConnectionID)
       case frame
       in Frame::Padding, Frame::Ping
       in Frame::Ack           then receive_ack(space, frame, now)
@@ -423,9 +450,9 @@ module QUIC
       in Frame::RetireConnectionID then receive_retire_connection_id(frame, header)
       in Frame::PathChallenge
         # answer the latest only: a flood of challenges queues one response
-        @path_response = frame.data.dup
+        @path_response = {frame.data.dup, @elsewhere}
       in Frame::PathResponse
-        # this endpoint never challenges a path
+        receive_path_response(frame.data, now)
       in Frame::NewToken
         raise TransportError.protocol_violation("NEW_TOKEN from a client") if server?
       in Frame::HandshakeDone
@@ -437,8 +464,6 @@ module QUIC
         raise TransportError.internal_error("unhandled frame")
       end
     end
-
-    @path_response : Bytes?
 
     private def receive_ack(space_id : Space, frame : Frame::Ack, now : Time::Instant) : Nil
       space = @spaces[space_id.value]
@@ -627,6 +652,21 @@ module QUIC
       Math.max(@idle_timeout, @recovery.pto(Space::Application) * 3)
     end
 
+    def keep_alive=(value : Bool) : Nil
+      synchronize do
+        return if value == @keep_alive
+        @keep_alive = value
+      end
+      wake if value
+    end
+
+    # Halfway to the idle timeout, unless something was sent that the peer
+    # must acknowledge.
+    private def keep_alive_at : Time::Instant?
+      return nil if !@keep_alive || !@state.established? || @sent_since_receive || datagram_limit == 0
+      @idle_deadline - idle_period / 2
+    end
+
     # When `handle_timeout` must be called, if nothing happens before.
     def timeout(now : Time::Instant) : Time::Instant?
       synchronize do
@@ -637,22 +677,33 @@ module QUIC
         if deadline = @handshake_deadline
           earliest = deadline if deadline < earliest
         end
-        @spaces.each do |space|
-          next if space.discarded?
-          if deadline = space.acks.deadline
-            earliest = deadline if deadline < earliest
-          end
+        if deadline = @path_deadline
+          earliest = deadline if deadline < earliest
         end
-        if timer = loss_timer(now)
-          earliest = timer[0] if timer[0] < earliest
-        end
-        earliest
+        # what may not be sent is not worth waking up for: more must come first
+        return earliest if datagram_limit == 0
+        Math.min(earliest, send_time(now) || earliest)
       end
+    end
+
+    # When there may be something to send.
+    private def send_time(now : Time::Instant) : Time::Instant?
+      earliest = loss_timer(now).try(&.[0])
+      @spaces.each do |space|
+        next if space.discarded?
+        earliest = sooner(earliest, space.acks.deadline)
+      end
+      {@pace_deadline, @challenge_at, keep_alive_at}.each { |time| earliest = sooner(earliest, time) }
+      earliest
+    end
+
+    private def sooner(one : Time::Instant?, other : Time::Instant?) : Time::Instant?
+      one && other ? Math.min(one, other) : one || other
     end
 
     private def loss_timer(now : Time::Instant) : {Time::Instant, Space, Bool}?
       # a server that may not send cannot probe: the client will
-      return nil if amplification_blocked?
+      return nil if datagram_limit == 0
       probe_idle = nil
       if !server? && !handshake_confirmed?
         probe_idle = @spaces[Space::Handshake.value].tx ? Space::Handshake : Space::Initial
@@ -678,6 +729,11 @@ module QUIC
         if (deadline = @handshake_deadline) && deadline <= now
           @close_error ||= ConnectionClosed.new(0_u64, false, false, "handshake timeout")
           return finish
+        end
+
+        abandon_path(now) if (deadline = @path_deadline) && deadline <= now
+        if (time = keep_alive_at) && time <= now
+          @spaces[Space::Application.value].probes += 1
         end
 
         timer = loss_timer(now)
@@ -742,12 +798,9 @@ module QUIC
       @accept_signal.close
       @handshake_signal.close
     end
-
-    private def amplification_blocked? : Bool
-      !@address_validated && @bytes_sent + MAX_DATAGRAM_SIZE > @bytes_received * 3
-    end
   end
 end
 
+require "./connection/path"
 require "./connection/streams"
 require "./connection/transmit"

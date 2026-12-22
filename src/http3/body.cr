@@ -10,7 +10,30 @@ module HTTP3
     @received = 0_u64
     @trailers = false
 
-    def initialize(@session : Server::Session, @stream : QUIC::Stream, @content_length : UInt64?)
+    # What the client sends, read at its pace.
+    private class Input < IO
+      def initialize(@stream : QUIC::Stream, @pace : HTTP2::Pace)
+      end
+
+      def read(slice : Bytes) : Int32
+        return 0 if slice.empty?
+        loop do
+          if count = @stream.read_available(slice)
+            return count
+          end
+          @pace.wait { |left| @stream.wait_readable(left) }
+        end
+      end
+
+      def write(slice : Bytes) : NoReturn
+        raise IO::Error.new("can't write to a request body")
+      end
+    end
+
+    @input : Input
+
+    def initialize(@session : Server::Session, @stream : QUIC::Stream, @content_length : UInt64?, @pace : HTTP2::Pace)
+      @input = Input.new(@stream, @pace)
     end
 
     def read(slice : Bytes) : Int32
@@ -20,9 +43,10 @@ module HTTP3
         return 0 unless next_frame
       end
 
-      count = @stream.read(slice[0, Math.min(slice.size.to_u64, @remaining)])
+      count = @input.read(slice[0, Math.min(slice.size.to_u64, @remaining)])
       raise ConnectionError.new(Code::FRAME_ERROR, "stream ended inside a DATA frame") if count == 0
       @remaining -= count
+      @pace.moved(count)
       count
     rescue ex : ConnectionError
       @session.fail(ex.code, ex.message)
@@ -44,7 +68,7 @@ module HTTP3
 
     # Reads the header of the next frame. False at the end of the stream.
     private def next_frame : Bool
-      type = Wire.varint?(@stream)
+      type = Wire.varint?(@input)
       unless type
         @complete = true
         if (expected = @content_length) && expected != @received
@@ -52,7 +76,7 @@ module HTTP3
         end
         return false
       end
-      length = Wire.varint(@stream)
+      length = Wire.varint(@input)
 
       case type
       when Wire::DATA
@@ -66,10 +90,10 @@ module HTTP3
       when Wire::HEADERS
         raise ConnectionError.new(Code::FRAME_UNEXPECTED, "second trailer section") if @trailers
         @trailers = true
-        fields = @session.read_fields(@stream, length)
+        fields = @session.read_fields(@input, length)
         Server::Session.well_formed { HTTP2::Message.trailers(fields) }
       else
-        @session.skip_frame(@stream, type, length)
+        @session.skip_frame(@input, type, length)
       end
       true
     end

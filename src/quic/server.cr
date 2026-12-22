@@ -27,18 +27,23 @@ module QUIC
 
     private class Entry
       getter connection : Connection
-      getter address : Socket::IPAddress
       getter wake = Channel(Nil).new(1)
+      # The IDs its packets are found by.
+      getter ids = [] of ConnectionID
+      property? handshaking = true
       # The ID the client first sent to, before it knew one of the server's.
       getter initial_dcid : ConnectionID
 
-      def initialize(@connection, @address, @initial_dcid)
+      def initialize(@connection, @initial_dcid)
       end
     end
 
     @socket : UDPSocket?
     @entries = Hash(ConnectionID, Entry).new
     @connections = Set(Entry).new
+    @handshakes = 0
+    # Whether the kernel takes several datagrams at once.
+    @grouping = false
     @mutex = Mutex.new
     @handler : Proc(Connection, Nil)?
     @closing = false
@@ -66,13 +71,31 @@ module QUIC
     def bind(host : String, port : Int32) : Socket::IPAddress
       socket = UDPSocket.new(Socket::IPAddress.new(host, port).family)
       socket.bind(host, port)
-      begin
-        socket.recv_buffer_size = 1 << 20
-        socket.send_buffer_size = 1 << 20
-      rescue Socket::Error
-      end
+      enlarge_buffers(socket)
+      @grouping = Batch.grouping?(socket)
       @socket = socket
       socket.local_address
+    end
+
+    # What the socket holds while the program is busy with something else. All
+    # connections share it, and what does not fit is lost.
+    SOCKET_BUFFER = 7_500_000
+
+    private def enlarge_buffers(socket : UDPSocket) : Nil
+      # some systems refuse a size that is too large, Linux gives less without a word
+      resize_buffers(socket, SOCKET_BUFFER) || resize_buffers(socket, 1 << 20)
+      got = Math.min(socket.recv_buffer_size, socket.send_buffer_size)
+      {% if flag?(:linux) %} got //= 2 {% end %} # it counts its own overhead
+      return if got >= SOCKET_BUFFER
+      Log.warn { "the system limits the UDP socket to buffers of #{got} bytes: packets may be lost under load. On Linux, set net.core.rmem_max and net.core.wmem_max to #{SOCKET_BUFFER}" }
+    end
+
+    private def resize_buffers(socket : UDPSocket, size : Int32) : Bool
+      socket.recv_buffer_size = size
+      socket.send_buffer_size = size
+      true
+    rescue Socket::Error
+      false
     end
 
     def connections : Int32
@@ -80,7 +103,7 @@ module QUIC
     end
 
     # Serves until `close`. *handler* is called, in a fiber of its own, with
-    # each connection whose handshake completed.
+    # each connection whose handshake completed. Raises when the socket fails.
     def listen(&handler : Connection ->) : Nil
       socket = @socket || raise Error.new("the server is not bound")
       @handler = handler
@@ -90,11 +113,13 @@ module QUIC
         begin
           receive(buffer[0, size], address)
         rescue ex
-          Log.error(exception: ex) { "QUIC: error handling a datagram" }
+          Log.error(exception: ex) { "error handling a datagram" }
         end
       end
-    rescue IO::Error
-      # the socket was closed
+    rescue ex : IO::Error
+      return if @closing || socket.nil? || socket.closed?
+      Log.error(exception: ex) { "the socket failed, no more connections are served" }
+      raise ex
     ensure
       @done.close
     end
@@ -122,9 +147,7 @@ module QUIC
       end
 
       if entry = @mutex.synchronize { @entries[header.dcid]? }
-        # a peer that changes address is not followed: see Config
-        return unless entry.address == address
-        entry.connection.receive(datagram, Time.instant)
+        entry.connection.receive(datagram, Time.instant, address)
         Endpoint.wake(entry.wake)
         return
       end
@@ -174,28 +197,41 @@ module QUIC
         reset_token: ->(cid : ConnectionID) { Server.reset_token(reset_key, cid) })
       connection.remote_address = address
       connection.local_address = @socket.try(&.local_address)
-      entry = Entry.new(connection, address, header.dcid)
+      entry = Entry.new(connection, header.dcid)
 
       connection.on_wake = -> { Endpoint.wake(entry.wake) }
       connection.on_connection_id = ->(cid : ConnectionID, added : Bool) do
         @mutex.synchronize do
-          if added
-            @entries[cid] = entry
-          elsif @entries[cid]? == entry
-            @entries.delete(cid)
-          end
+          added ? name(entry, cid) : unname(entry, cid)
         end
         nil
       end
 
       @mutex.synchronize do
         @connections << entry
-        @entries[scid] = entry
-        @entries[header.dcid] = entry
+        @handshakes += 1
+        name(entry, scid)
+        name(entry, header.dcid)
       end
 
-      connection.receive(datagram, Time.instant)
+      connection.receive(datagram, Time.instant, address)
       spawn(name: "quic-connection") { drive(entry) }
+    end
+
+    private def name(entry : Entry, cid : ConnectionID) : Nil
+      @entries[cid] = entry
+      entry.ids << cid
+    end
+
+    private def unname(entry : Entry, cid : ConnectionID) : Nil
+      @entries.delete(cid) if @entries[cid]?.same?(entry)
+      entry.ids.delete(cid)
+    end
+
+    private def handshake_over(entry : Entry) : Nil
+      return unless entry.handshaking?
+      entry.handshaking = false
+      @handshakes -= 1
     end
 
     private def retry? : Bool
@@ -206,34 +242,41 @@ module QUIC
       end
     end
 
-    private def handshakes : Int32
-      @mutex.synchronize { @connections.count { |entry| !entry.connection.handshake_complete? } }
+    # Handshakes in progress.
+    def handshakes : Int32
+      @mutex.synchronize { @handshakes }
     end
 
     private def drive(entry : Entry) : Nil
       connection = entry.connection
-      address = entry.address
       established = -> do
         # the client now uses the server's connection ID
-        @mutex.synchronize { @entries.delete(entry.initial_dcid) if @entries[entry.initial_dcid]? == entry }
+        @mutex.synchronize do
+          unname(entry, entry.initial_dcid)
+          handshake_over(entry)
+        end
         if handler = @handler
           spawn(name: "quic-handler") do
             handler.call(connection)
           rescue ex
-            Log.error(exception: ex) { "QUIC: unhandled exception in a connection handler" }
+            Log.error(exception: ex) { "unhandled exception in a connection handler" }
             connection.close(TransportError::Code::INTERNAL_ERROR.value, application: false)
           end
         end
         nil
       end
 
-      Endpoint.drive(connection, entry.wake, established) { |datagram| send(datagram, address) }
+      batch = Batch.new(@socket || return, @grouping)
+      Endpoint.drive(connection, entry.wake, established, -> { batch.flush }) do |datagram|
+        connection.destination.try { |address| batch.add(datagram, address) }
+      end
     rescue ex
-      Log.error(exception: ex) { "QUIC: connection failed" }
+      Log.error(exception: ex) { "connection failed" }
     ensure
       @mutex.synchronize do
         @connections.delete(entry)
-        @entries.reject! { |_, other| other == entry }
+        entry.ids.dup.each { |cid| unname(entry, cid) }
+        handshake_over(entry)
       end
     end
 

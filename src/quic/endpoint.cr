@@ -7,7 +7,7 @@ module QUIC
   # :nodoc:
   module Endpoint
     # Datagrams sent in a row before other fibers get a turn.
-    BURST = 16
+    BURST = 32
 
     def self.wake(channel : Channel(Nil)) : Nil
       select
@@ -16,7 +16,8 @@ module QUIC
       end
     end
 
-    def self.drive(connection : Connection, wake : Channel(Nil), established : Proc(Nil)? = nil, &send : Bytes ->) : Nil
+    # *send* may hold datagrams back until *flush* is called.
+    def self.drive(connection : Connection, wake : Channel(Nil), established : Proc(Nil)? = nil, flush : Proc(Nil)? = nil, &send : Bytes ->) : Nil
       announced = false
       loop do
         now = Time.instant
@@ -25,10 +26,13 @@ module QUIC
           send.call(datagram)
           sent += 1
           if sent % BURST == 0
+            flush.try(&.call)
             Fiber.yield
             now = Time.instant
           end
         end
+
+        flush.try(&.call)
 
         if !announced && connection.handshake_complete? && connection.open?
           announced = true

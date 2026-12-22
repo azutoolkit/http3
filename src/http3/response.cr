@@ -5,11 +5,44 @@ module HTTP3
     @stream_output : Output
 
     # :nodoc:
-    def initialize(@stream : QUIC::Stream, @head : Bool = false)
+    def initialize(@stream : QUIC::Stream, @pace : HTTP2::Pace, @head : Bool = false)
       @stream_output = uninitialized Output
       super(IO::Memory.new(0), "HTTP/1.1")
       @version = "HTTP/3.0"
       @output = @stream_output = Output.new(self, stream)
+    end
+
+    # Sends *headers* before the response, in one with status 103 (RFC 8297):
+    # `Link` fields, for what the client can load while the handler works.
+    # It may be done several times, until the response begins.
+    def early_hints(headers : HTTP::Headers) : Nil
+      raise IO::Error.new("Headers already sent") if started? || closed?
+      send(Wire.frame(Wire::HEADERS, QPACK::Encoder.encode(HTTP2::Message.response(HTTP::Status::EARLY_HINTS, headers))))
+    end
+
+    # Waits until the client was sent everything.
+    # :nodoc:
+    def wait : Nil
+      until @stream.sent?
+        wait_for_client
+      end
+    end
+
+    protected def send(slice : Bytes) : Nil
+      until slice.empty?
+        count = @stream.write_available(slice)
+        slice += count
+        wait_for_client if count == 0
+      end
+    end
+
+    private def wait_for_client : Nil
+      @pace.moved(@stream.progress)
+      @pace.wait { |left| @stream.wait_writable(left) }
+    rescue ex : IO::TimeoutError
+      # it may have waited for its turn
+      @pace.moved(@stream.progress)
+      raise ex if @pace.over?
     end
 
     # HTTP/3 has no connection to take over.
@@ -44,7 +77,7 @@ module HTTP3
       cookies.add_response_headers(headers) if has_cookies?
 
       @wrote_headers = true
-      @stream.write(Wire.frame(Wire::HEADERS, QPACK::Encoder.encode(HTTP2::Message.response(status, headers))))
+      send(Wire.frame(Wire::HEADERS, QPACK::Encoder.encode(HTTP2::Message.response(status, headers))))
     end
 
     protected def head? : Bool
@@ -95,8 +128,8 @@ module HTTP3
         header = IO::Memory.new(9)
         QUIC::VarInt.write(header, Wire::DATA)
         QUIC::VarInt.write(header, slice.size)
-        @stream.write(header.to_slice)
-        @stream.write(slice)
+        @response.send(header.to_slice)
+        @response.send(slice)
       rescue ex : IO::Error | QUIC::Error
         @closed = true
         raise HTTP::Server::ClientError.new("Error while writing data to the client", ex)

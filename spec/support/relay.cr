@@ -4,14 +4,31 @@ require "socket"
 class LossyRelay
   property? lossy = false
   @client : Socket::IPAddress?
+  @server_port : Int32
+  @back : UDPSocket
 
   def initialize(server_port : Int32)
     @front = UDPSocket.new
     @front.bind("127.0.0.1", 0)
-    @back = UDPSocket.new
-    @back.connect("127.0.0.1", server_port)
+    @server_port = server_port
+    @back = back
     spawn to_server
-    spawn to_client
+    spawn to_client(@back)
+  end
+
+  # The server sees the client at another port from now on, and what it sends
+  # to the last one is lost: a NAT forgot the client.
+  def rebind : Nil
+    before = @back
+    @back = back
+    spawn to_client(@back)
+    before.close
+  end
+
+  private def back : UDPSocket
+    socket = UDPSocket.new
+    socket.connect("127.0.0.1", @server_port)
+    socket
   end
 
   def port : Int32
@@ -32,10 +49,10 @@ class LossyRelay
   rescue IO::Error
   end
 
-  private def to_client : Nil
+  private def to_client(back : UDPSocket) : Nil
     buffer = Bytes.new(65_536)
     loop do
-      size, _ = @back.receive(buffer)
+      size, _ = back.receive(buffer)
       client = @client
       @front.send(buffer[0, size], client) if client && !lossy?
     end

@@ -17,7 +17,100 @@ private def ack(recovery, ranges : Array({Int32, Int32}), ms, space = QUIC::Spac
   recovery.on_ack_received(space, frame, delay.milliseconds, next_number.to_u64, at(ms))
 end
 
+private def grown(recovery, rounds) : Nil
+  number = 0
+  rounds.times do |round|
+    first = number
+    while recovery.room?
+      send(recovery, number, round * 100)
+      number += 1
+    end
+    ack(recovery, [{first, number - 1}], round * 100 + 100, next_number: number)
+  end
+end
+
+describe QUIC::Pacer do
+  it "lets a burst go, then spreads packets at the rate" do
+    pacer = QUIC::Pacer.new
+    rate = 1_200_000.0 # a packet each millisecond
+    11.times do
+      pacer.next_departure(at(0), rate).should be_nil
+      pacer.sent(1200, at(0), rate)
+    end
+    # timers are no finer than a millisecond
+    pacer.sent(1200, at(0), rate)
+    (pacer.next_departure(at(0), rate).not_nil! - at(0)).total_milliseconds.should be_close(2, 0.01)
+    pacer.next_departure(at(1), rate).should be_nil
+  end
+
+  it "does not save up for more than a burst" do
+    pacer = QUIC::Pacer.new
+    pacer.sent(1200, at(0), 1_200_000.0)
+    sent = 0
+    until pacer.next_departure(at(60_000), 1_200_000.0)
+      pacer.sent(1200, at(60_000), 1_200_000.0)
+      sent += 1
+    end
+    sent.should be <= 12
+  end
+end
+
+describe QUIC::SlowStart do
+  # a round of ten packets that each took *rtt*
+  round = ->(slow_start : QUIC::SlowStart, index : Int32, rtt : Time::Span) do
+    (0...10).any? { |i| slow_start.sample(rtt, (index * 10 + i).to_u64, (index * 10 + 10).to_u64) }
+  end
+
+  it "goes on while the round trip stays the same" do
+    slow_start = QUIC::SlowStart.new
+    20.times { |i| round.call(slow_start, i, (50 + i % 3).milliseconds).should be_false }
+    slow_start.conservative?.should be_false
+  end
+
+  it "slows down when the round trip grows, and ends five rounds later" do
+    slow_start = QUIC::SlowStart.new
+    3.times { |i| round.call(slow_start, i, 50.milliseconds) }
+    round.call(slow_start, 3, 60.milliseconds).should be_false
+    slow_start.conservative?.should be_true
+    (4..7).each { |i| round.call(slow_start, i, 60.milliseconds).should be_false }
+    round.call(slow_start, 8, 60.milliseconds).should be_true
+  end
+
+  it "speeds up again when the delay was a passing one" do
+    slow_start = QUIC::SlowStart.new
+    3.times { |i| round.call(slow_start, i, 50.milliseconds) }
+    round.call(slow_start, 3, 60.milliseconds)
+    round.call(slow_start, 4, 50.milliseconds).should be_false
+    slow_start.conservative?.should be_false
+  end
+end
+
 describe QUIC::Recovery do
+  it "does not grow a window that is not used" do
+    recovery = QUIC::Recovery.new
+    50.times do |i|
+      send(recovery, i, i * 100)
+      ack(recovery, [{i, i}], i * 100 + 50)
+    end
+    recovery.congestion_window.should eq(QUIC::Recovery::INITIAL_WINDOW)
+  end
+
+  it "grows the window up to its limit" do
+    recovery = QUIC::Recovery.new
+    grown(recovery, 12)
+    recovery.congestion_window.should eq(QUIC::Recovery::MAXIMUM_WINDOW)
+  end
+
+  it "forgets what the path taught when the peer is reached over another" do
+    recovery = QUIC::Recovery.new
+    grown(recovery, 3)
+    send(recovery, 500, 1000)
+    recovery.reset_path(at(1000)).map(&.number).should eq([500])
+    recovery.congestion_window.should eq(QUIC::Recovery::INITIAL_WINDOW)
+    recovery.bytes_in_flight.should eq(0)
+    recovery.smoothed_rtt.should eq(QUIC::Recovery::INITIAL_RTT)
+  end
+
   it "starts with the initial window and RTT" do
     recovery = QUIC::Recovery.new
     recovery.congestion_window.should eq(12_000)

@@ -18,7 +18,22 @@ module HTTP3
       @control : QUIC::Stream?
       @peer_streams = Set(UInt64).new
       @mutex = Mutex.new
-      @running = Atomic(Int32).new(0)
+      @running = 0
+
+      # A request being served: its stream, the priority the client gave it on
+      # the control stream, and whether that counts.
+      private class Exchange
+        getter stream : QUIC::Stream
+        property update : HTTP2::Priority?
+        property? ready = false
+
+        def initialize(@stream, @update)
+        end
+      end
+
+      @exchanges = {} of UInt64 => Exchange
+      # Priorities of requests that have not come yet.
+      @early_priorities = {} of UInt64 => HTTP2::Priority
       # Requests on streams from this ID on are refused: the client was told.
       @goaway : UInt64?
       # The stream after the last request taken.
@@ -31,7 +46,13 @@ module HTTP3
       end
 
       def running : Int32
-        @running.get
+        @mutex.synchronize { @running }
+      end
+
+      # A request comes under way, or ends. Until then the client must stay
+      # reachable.
+      private def running=(change : Int32) : Nil
+        @mutex.synchronize { @quic.keep_alive = (@running += change) > 0 }
       end
 
       # Serves the connection until it is over.
@@ -85,6 +106,7 @@ module HTTP3
 
       private def open_control : Nil
         stream = @quic.open_stream(bidirectional: false)
+        stream.prioritize(0, whole: true)
         stream.write_timeout = @config.write_timeout
         settings = IO::Memory.new(16)
         QUIC::VarInt.write(settings, Wire::SETTINGS_MAX_FIELD_SECTION_SIZE)
@@ -162,6 +184,10 @@ module HTTP3
             single_varint(stream, length)
             # this server pushes nothing
             raise ConnectionError.new(Code::ID_ERROR, "CANCEL_PUSH for a push that was never promised")
+          when Wire::PRIORITY_UPDATE
+            priority_update(stream, length)
+          when Wire::PRIORITY_UPDATE_PUSH
+            raise ConnectionError.new(Code::ID_ERROR, "PRIORITY_UPDATE for a push that was never promised")
           when Wire::DATA, Wire::HEADERS, Wire::PUSH_PROMISE
             raise ConnectionError.new(Code::FRAME_UNEXPECTED, "frame type #{type} on the control stream")
           else
@@ -187,6 +213,48 @@ module HTTP3
         raise ConnectionError.new(Code::FRAME_ERROR, "truncated SETTINGS frame")
       end
 
+      # RFC 9218, section 7.2
+      private def priority_update(stream : QUIC::Stream, length : UInt64) : Nil
+        spend("PRIORITY_UPDATE frames")
+        raise ConnectionError.new(Code::EXCESSIVE_LOAD, "PRIORITY_UPDATE frame of #{length} bytes") if length > 4096
+        payload = Bytes.new(length.to_i)
+        stream.read_fully(payload)
+        io = IO::Memory.new(payload)
+        id = Wire.varint?(io) || raise IO::EOFError.new
+        # client-initiated and bidirectional, among those it may open
+        raise ConnectionError.new(Code::ID_ERROR, "PRIORITY_UPDATE for stream #{id}") if id & 0x3 != 0 || id >> 2 >= @quic.stream_limit
+        priority = HTTP2::Priority.parse(String.new(payload + io.pos))
+
+        @mutex.synchronize do
+          if exchange = @exchanges[id]?
+            exchange.update = priority
+            prioritize(stream: exchange.stream, priority: priority) if exchange.ready?
+          elsif id >= @next_request
+            @early_priorities[id] = priority
+          end
+        end
+      rescue IO::EOFError
+        raise ConnectionError.new(Code::FRAME_ERROR, "truncated PRIORITY_UPDATE frame")
+      end
+
+      private def prioritize(stream : QUIC::Stream, priority : HTTP2::Priority) : Nil
+        stream.prioritize(priority.urgency, priority.whole?)
+      end
+
+      # A proxy may carry several clients on one connection: none may have its
+      # responses sent before the others' (RFC 9218, section 13.1).
+      FORWARDED = {"Via", "Forwarded", "X-Forwarded-For"}
+
+      private def take_priority(stream : QUIC::Stream, headers : HTTP::Headers) : Nil
+        return if FORWARDED.any? { |name| headers.has_key?(name) }
+        @mutex.synchronize do
+          exchange = @exchanges[stream.id]? || return
+          exchange.ready = true
+          # what comes on the control stream is newer than the request
+          prioritize(stream, exchange.update || HTTP2::Priority.parse(headers["Priority"]?))
+        end
+      end
+
       private def single_varint(stream : QUIC::Stream, length : UInt64) : UInt64
         # a length nobody would send by mistake is refused as a load, before
         # any of it arrives
@@ -203,14 +271,15 @@ module HTTP3
       end
 
       # Drops a frame this server has no use for.
-      def skip_frame(stream : QUIC::Stream, type : UInt64, length : UInt64) : Nil
-        if Wire::HTTP2_ONLY.includes?(type) || type.in?(Wire::SETTINGS, Wire::GOAWAY, Wire::MAX_PUSH_ID, Wire::CANCEL_PUSH, Wire::PUSH_PROMISE)
+      def skip_frame(stream : IO, type : UInt64, length : UInt64, deadline : Time::Instant? = nil) : Nil
+        if Wire::HTTP2_ONLY.includes?(type) || type.in?(Wire::SETTINGS, Wire::GOAWAY, Wire::MAX_PUSH_ID, Wire::CANCEL_PUSH, Wire::PUSH_PROMISE, Wire::PRIORITY_UPDATE, Wire::PRIORITY_UPDATE_PUSH)
           raise ConnectionError.new(Code::FRAME_UNEXPECTED, "frame type #{type}")
         end
         spend("unknown frames")
 
         buffer = uninitialized UInt8[4096]
         while length > 0
+          limit_wait(stream, deadline)
           count = stream.read(buffer.to_slice[0, Math.min(length, 4096_u64)])
           raise IO::EOFError.new if count == 0
           length -= count
@@ -255,25 +324,26 @@ module HTTP3
             true
           else
             @next_request = Math.max(@next_request, stream.id + 4)
+            @exchanges[stream.id] = Exchange.new(stream, @early_priorities.delete(stream.id))
             false
           end
         end
         return reject(stream, Code::REQUEST_REJECTED) if refused
 
-        stream.write_timeout = @config.write_timeout
         request = read_request(stream)
+        take_priority(stream, request.headers)
 
         # handlers of requests the client cancelled still run: they count, or
         # cancelling would buy unlimited concurrency
-        if @running.get >= @config.quic.max_streams_bidi
+        if running >= @config.quic.max_streams_bidi
           spend("requests beyond the limit")
           return reject(stream, Code::REQUEST_REJECTED)
         end
-        @running.add(1)
+        self.running = 1
         begin
           handle(stream, request)
         ensure
-          @running.sub(1)
+          self.running = -1
         end
       rescue ex : ConnectionError
         fail(ex.code, ex.message)
@@ -293,6 +363,8 @@ module HTTP3
         reject(stream, Code::REQUEST_CANCELLED)
       rescue IO::Error | QUIC::Error
         # the connection is over
+      ensure
+        @mutex.synchronize { @exchanges.delete(stream.id) }
       end
 
       # Reads the header section of a request, within the time a client has
@@ -310,12 +382,16 @@ module HTTP3
           when Wire::DATA
             raise ConnectionError.new(Code::FRAME_UNEXPECTED, "DATA before the header section")
           else
-            skip_frame(stream, type, length)
+            skip_frame(stream, type, length, deadline)
           end
         end
-        stream.read_timeout = @config.read_timeout
+        stream.read_timeout = nil
 
         build(stream, Session.well_formed { HTTP2::Message.request(fields) })
+      end
+
+      private def limit_wait(stream : IO, deadline : Time::Instant?) : Nil
+        stream.read_timeout = remaining(deadline) if deadline && stream.is_a?(QUIC::Stream)
       end
 
       private def remaining(deadline : Time::Instant) : Time::Span
@@ -325,7 +401,7 @@ module HTTP3
       end
 
       # Reads and decodes a field section of *length* bytes.
-      def read_fields(stream : QUIC::Stream, length : UInt64, deadline : Time::Instant? = nil) : Array({String, String})
+      def read_fields(stream : IO, length : UInt64, deadline : Time::Instant? = nil) : Array({String, String})
         # what encodes the fields is no smaller than what they count for
         # less 32 bytes each, so a larger block cannot hold an acceptable section
         if length > @config.max_field_section_size
@@ -335,7 +411,7 @@ module HTTP3
         block = Bytes.new(length.to_i)
         offset = 0
         while offset < block.size
-          stream.read_timeout = remaining(deadline) if deadline
+          limit_wait(stream, deadline)
           count = stream.read(block + offset)
           raise IO::EOFError.new if count == 0
           offset += count
@@ -360,7 +436,7 @@ module HTTP3
         if stream.read_finished?
           raise StreamError.new(Code::MESSAGE_ERROR, "content-length without a body") if length && length > 0
         else
-          body = Body.new(self, stream, length)
+          body = Body.new(self, stream, length, pace(@config.read_timeout))
         end
 
         request = HTTP::Request.new(head.method, head.resource, head.headers, body)
@@ -371,16 +447,26 @@ module HTTP3
         raise StreamError.new(Code::MESSAGE_ERROR, "invalid request")
       end
 
+      private def pace(patience : Time::Span) : HTTP2::Pace
+        HTTP2::Pace.new(patience, @config.min_transfer_rate)
+      end
+
       private def handle(stream : QUIC::Stream, request : HTTP::Request) : Nil
-        response = Response.new(stream, head: request.method == "HEAD")
+        response = Response.new(stream, pace(@config.write_timeout), head: request.method == "HEAD")
         context = HTTP::Server::Context.new(request, response)
         address(context)
 
         begin
           @handler.call(context)
-        rescue ex : IO::Error | QUIC::Error | HTTP::Server::ClientError
+        rescue ex : HTTP::Server::ClientError
           Log.debug(exception: ex) { "Request ended early" }
+          stream.reset(Code::REQUEST_CANCELLED.value)
         rescue ex
+          # a client that goes away is not a fault of the handler
+          if stream.abandoned?
+            stream.reset(Code::REQUEST_CANCELLED.value)
+            return
+          end
           Log.error(exception: ex) { "Unhandled exception on HTTP::Handler" }
           crash(stream, response)
         ensure
@@ -394,6 +480,10 @@ module HTTP3
           body = request.body
           stream.stop_reading(Code::NO_ERROR.value) if body.is_a?(Body) && !body.complete?
         end
+        response.wait
+      rescue ex : IO::TimeoutError
+        Log.debug { "HTTP/3 response not taken: #{ex.message}" }
+        stream.reset(Code::REQUEST_CANCELLED.value)
       end
 
       private def address(context : HTTP::Server::Context) : Nil
