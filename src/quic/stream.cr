@@ -181,6 +181,15 @@ module QUIC
       send.complete? || (!reset_sent.nil? && reset_acked?)
     end
 
+    # Whether the peer has all that was written so far, the end included when
+    # it was written too.
+    # :nodoc:
+    def delivered? : Bool
+      send = @send || return true
+      return true if send_done?
+      !send.finished? && reset_sent.nil? && send.flushed?
+    end
+
     # Whether everything the peer will ever send on the stream arrived.
     # :nodoc:
     def recv_done? : Bool

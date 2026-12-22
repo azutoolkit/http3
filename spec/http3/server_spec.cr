@@ -1,5 +1,6 @@
 require "../spec_helper"
 require "../support/h3"
+require "../support/relay"
 
 private alias W = HTTP3::Wire
 
@@ -592,6 +593,27 @@ if HTTP3::Server.available?
         client.reset_code(late).should eq(HTTP3::Code::REQUEST_REJECTED)
         client.read(slow).text.should eq("slow")
         client.closed_with.should eq(HTTP3::Code::NO_ERROR)
+      end
+
+      it "waits until the client has the whole response, though packets are lost" do
+        server = HTTP3::Server.new(TestTLS.server_context(nil), H3Spec::HANDLER)
+        relay = LossyRelay.new(server.bind("127.0.0.1", 0).port)
+        spawn { server.listen }
+        client = H3Client.new(relay.port)
+        slow = client.stream
+        slow.write(H3Client.headers(H3Client.fields("GET", "/slow?ms=200")))
+        slow.close_write
+        sleep 100.milliseconds
+        spawn { server.close(5.seconds) }
+
+        # nothing gets through while the handler ends and for a while after
+        relay.lossy = true
+        sleep 300.milliseconds
+        relay.lossy = false
+        client.read(slow).text.should eq("slow")
+        client.closed_with.should eq(HTTP3::Code::NO_ERROR)
+      ensure
+        relay.try(&.close)
       end
 
       it "does not wait for requests beyond its timeout" do

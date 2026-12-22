@@ -183,6 +183,12 @@ module QUIC
       @state.handshaking? || @state.established?
     end
 
+    # Whether the peer acknowledged everything the streams were given. What it
+    # did not is lost when the connection closes.
+    def delivered? : Bool
+      synchronize { @streams.each_value.all?(&.delivered?) }
+    end
+
     def alpn_protocol : String?
       @tls.alpn_protocol
     end

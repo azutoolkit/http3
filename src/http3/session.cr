@@ -47,7 +47,8 @@ module HTTP3
       end
 
       # Tells the client to send no more requests (RFC 9114, section 5.2),
-      # waits up to *timeout* for those in flight, and closes the connection.
+      # waits up to *timeout* until those in flight are answered and the client
+      # has the answers, and closes the connection.
       def shutdown(timeout : Time::Span) : Nil
         id = @mutex.synchronize { @goaway ||= @next_request }
         begin
@@ -56,7 +57,7 @@ module HTTP3
         end
 
         deadline = Time.instant + timeout
-        while running > 0 && @quic.open? && Time.instant < deadline
+        while (running > 0 || !@quic.delivered?) && @quic.open? && Time.instant < deadline
           sleep 5.milliseconds
         end
         @quic.close(Code::NO_ERROR.value)
