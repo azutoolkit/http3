@@ -12,7 +12,6 @@ crystal: ">= 1.22.1"
 dependencies:
   http2:
     github: azutoolkit/http2
-    # until http2 has a release
-    branch: master
+    version: ~> 0.1.0
 
 license: MIT
