@@ -12,7 +12,7 @@ crystal: ">= 1.22.1"
 dependencies:
   http2:
     github: azutoolkit/http2
-    # until it is on http2's master
-    branch: claude/confident-feynman-prcxjr
+    # until http2 has a release
+    branch: master
 
 license: MIT
