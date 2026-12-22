@@ -40,13 +40,6 @@ jobs:
           make -j"$(nproc)"
           make install_sw
 
-      # http2 is private for now: SHARDS_TOKEN is a token that can read it.
-      - name: Give shards access to http2
-        env:
-          SHARDS_TOKEN: ${{ secrets.SHARDS_TOKEN }}
-        if: env.SHARDS_TOKEN != ''
-        run: git config --global url."https://x-access-token:$SHARDS_TOKEN@github.com/".insteadOf "https://github.com/"
-
       - run: shards install
       - run: crystal tool format --check src spec samples
 
