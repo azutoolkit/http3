@@ -6,6 +6,7 @@
 set -eu
 
 H3SPEC_VERSION=v0.1.15
+H3SPEC_SHA256=c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830
 PORT=${PORT:-4443}
 dir=$(mktemp -d)
 trap 'kill $pid 2>/dev/null || true; rm -rf "$dir"' EXIT
@@ -13,7 +14,8 @@ trap 'kill $pid 2>/dev/null || true; rm -rf "$dir"' EXIT
 h3spec=${H3SPEC:-bin/h3spec}
 if [ ! -x "$h3spec" ]; then
   mkdir -p bin
-  curl -fsSL -o bin/h3spec "https://github.com/kazu-yamamoto/h3spec/releases/download/$H3SPEC_VERSION/h3spec-linux-x86_64"
+  env -u LD_LIBRARY_PATH curl -fsSL -o bin/h3spec "https://github.com/kazu-yamamoto/h3spec/releases/download/$H3SPEC_VERSION/h3spec-linux-x86_64"
+  echo "$H3SPEC_SHA256  bin/h3spec" | sha256sum -c >/dev/null
   chmod +x bin/h3spec
   h3spec=bin/h3spec
 fi

@@ -101,7 +101,7 @@ module QPACK
         @pos += length.to_i
         text = if huffman
                  begin
-                   HTTP2::HPACK.huffman_decode(raw)
+                   HTTP2::HPACK::Huffman.decode(raw)
                  rescue ex : HTTP2::HPACK::Error
                    raise Error.new(ex.message)
                  end

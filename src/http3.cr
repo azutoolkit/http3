@@ -1,6 +1,6 @@
 require "http/server"
-require "http2/fields"
-require "http2/budget"
+require "http2/message"
+require "http2/rate_limit"
 require "./quic"
 require "./qpack"
 require "./http3/error"

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# QUIC's handshake needs OpenSSL 3.5, which the image does not have yet: it is built once and cached.
+env:
+  OPENSSL_VERSION: 3.5.4
+  OPENSSL_SHA256: 967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: crystallang/crystal:1.22.1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache OpenSSL
+        id: openssl
+        uses: actions/cache@v6
+        with:
+          path: /opt/openssl
+          key: openssl-${{ env.OPENSSL_VERSION }}-ubuntu-24.04
+
+      - name: Build OpenSSL
+        if: steps.openssl.outputs.cache-hit != 'true'
+        run: |
+          apt-get update && apt-get install -y curl perl make gcc
+          curl -fsSL -o /tmp/openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  /tmp/openssl.tar.gz" | sha256sum -c
+          tar xzf /tmp/openssl.tar.gz -C /tmp
+          cd "/tmp/openssl-$OPENSSL_VERSION"
+          ./Configure --prefix=/opt/openssl --openssldir=/opt/openssl/ssl --libdir=lib no-docs no-tests no-apps
+          make -j"$(nproc)"
+          make install_sw
+
+      # http2 is private for now: SHARDS_TOKEN is a token that can read it.
+      - name: Give shards access to http2
+        env:
+          SHARDS_TOKEN: ${{ secrets.SHARDS_TOKEN }}
+        if: env.SHARDS_TOKEN != ''
+        run: git config --global url."https://x-access-token:$SHARDS_TOKEN@github.com/".insteadOf "https://github.com/"
+
+      - run: shards install
+      - run: crystal tool format --check src spec samples
+
+      # The packages above bring their own `openssl` command: only Crystal's programs use the new library.
+      - name: Use the new OpenSSL
+        run: |
+          echo "PKG_CONFIG_PATH=/opt/openssl/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/openssl/lib" >> "$GITHUB_ENV"
+
+      - run: crystal spec
+        env:
+          REQUIRE_QUIC: 1
+
+      - name: Conformance (h3spec)
+        run: |
+          env -u LD_LIBRARY_PATH sh -c 'command -v curl && command -v openssl || (apt-get update && apt-get install -y curl openssl)'
+          script/conformance.sh

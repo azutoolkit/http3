@@ -67,9 +67,7 @@ module HTTP3
         raise ConnectionError.new(Code::FRAME_UNEXPECTED, "second trailer section") if @trailers
         @trailers = true
         fields = @session.read_fields(@stream, length)
-        if error = HTTP2::Fields.trailers_error(Server::Session.headers(fields))
-          raise StreamError.new(Code::MESSAGE_ERROR, error)
-        end
+        Server::Session.well_formed { HTTP2::Message.trailers(fields) }
       else
         @session.skip_frame(@stream, type, length)
       end

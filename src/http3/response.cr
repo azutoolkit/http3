@@ -2,9 +2,6 @@ module HTTP3
   # The response of a request received over HTTP/3: the standard library's
   # response, written to a QUIC stream.
   class Response < HTTP::Server::Response
-    # Header fields of a connection, which HTTP/3 forbids (RFC 9114, 4.2).
-    CONNECTION_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"}
-
     @stream_output : Output
 
     # :nodoc:
@@ -46,15 +43,8 @@ module HTTP3
     protected def send_headers : Nil
       cookies.add_response_headers(headers) if has_cookies?
 
-      fields = [{":status", status.code.to_s}]
-      headers.each do |name, values|
-        name = name.downcase
-        next if CONNECTION_HEADERS.includes?(name)
-        values.each { |value| fields << {name, value} }
-      end
-
       @wrote_headers = true
-      @stream.write(Wire.frame(Wire::HEADERS, QPACK::Encoder.encode(fields)))
+      @stream.write(Wire.frame(Wire::HEADERS, QPACK::Encoder.encode(HTTP2::Message.response(status, headers))))
     end
 
     protected def head? : Bool

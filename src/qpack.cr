@@ -1,4 +1,4 @@
-require "http2/hpack/hpack"
+require "http2/hpack"
 require "./qpack/static_table"
 require "./qpack/decoder"
 require "./qpack/encoder"

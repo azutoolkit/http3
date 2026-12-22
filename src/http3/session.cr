@@ -24,10 +24,10 @@ module HTTP3
       # The stream after the last request taken.
       @next_request = 0_u64
       @max_push_id : UInt64?
-      @budget : HTTP2::Budget
+      @budget : HTTP2::RateLimit
 
       def initialize(@quic : QUIC::Connection, @handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config)
-        @budget = HTTP2::Budget.new(@config.control_burst, @config.control_rate)
+        @budget = HTTP2::RateLimit.new(@config.control_burst, @config.control_rate)
       end
 
       def running : Int32
@@ -77,7 +77,7 @@ module HTTP3
 
       # Counts something a client can repeat at no cost to itself.
       def spend(what : String) : Nil
-        raise ConnectionError.new(Code::EXCESSIVE_LOAD, "too many #{what}") unless @budget.take?
+        raise ConnectionError.new(Code::EXCESSIVE_LOAD, "too many #{what}") unless @budget.spend?
       end
 
       # ------------------------------------------------------- our streams
@@ -314,11 +314,7 @@ module HTTP3
         end
         stream.read_timeout = @config.read_timeout
 
-        received = Session.headers(fields)
-        if error = HTTP2::Fields.request_error(received) || authority_error(received)
-          raise StreamError.new(Code::MESSAGE_ERROR, error)
-        end
-        build(stream, received)
+        build(stream, Session.well_formed { HTTP2::Message.request(fields) })
       end
 
       private def remaining(deadline : Time::Instant) : Time::Span
@@ -350,66 +346,23 @@ module HTTP3
         raise ConnectionError.new(Code::QPACK_DECOMPRESSION_FAILED, ex.message)
       end
 
-      # The fields as a header set. Raises `StreamError` for a name the
-      # rules of HTTP/3 refuse before anything else looks at it: uppercase
-      # letters are lost once the names are compared without case.
-      def self.headers(fields : Array({String, String})) : HTTP::Headers
-        headers = HTTP::Headers.new
-        fields.each do |name, value|
-          if name.empty? || name.each_byte.any? { |byte| 0x41 <= byte <= 0x5a }
-            raise StreamError.new(Code::MESSAGE_ERROR, "invalid field name")
-          end
-          headers.add(name, value)
-        end
-        headers
-      rescue ArgumentError
-        raise StreamError.new(Code::MESSAGE_ERROR, "invalid field")
+      # The rules of a well-formed message are those of HTTP/2 (RFC 9114,
+      # section 4.1.2).
+      def self.well_formed(&)
+        yield
+      rescue ex : HTTP2::Message::Malformed
+        raise StreamError.new(Code::MESSAGE_ERROR, ex.message)
       end
 
-      # RFC 9114, section 4.3.1: a request for a scheme with an authority
-      # names it, in :authority or in Host, and never with an empty value.
-      private def authority_error(headers : HTTP::Headers) : String?
-        return nil if headers[":method"] == "CONNECT"
-        authority = headers[":authority"]?
-        host = headers["host"]?
-        return "empty :authority" if authority && authority.empty?
-        return "empty host" if host && host.empty?
-        return "request without :authority or host" if !authority && !host && headers[":scheme"].in?("http", "https")
-        nil
-      end
-
-      private def build(stream : QUIC::Stream, received : HTTP::Headers) : HTTP::Request
-        method = received[":method"]
-        authority = received[":authority"]?
-        resource = method == "CONNECT" ? authority.to_s : received[":path"]
-
-        headers = HTTP::Headers.new
-        cookies = nil
-        received.each do |name, values|
-          next if name.starts_with?(':')
-          if name == "cookie"
-            # split by clients for compression (RFC 9114, section 4.2.1)
-            (cookies ||= [] of String).concat(values)
-          else
-            values.each { |value| headers.add(name, value) }
-          end
-        end
-        headers["Cookie"] = cookies.join("; ") if cookies
-        headers["Host"] = authority if authority && !headers.has_key?("Host")
-
-        length = begin
-          HTTP2::Fields.content_length(received)
-        rescue ArgumentError
-          raise StreamError.new(Code::MESSAGE_ERROR, "invalid content-length")
-        end
+      private def build(stream : QUIC::Stream, head : HTTP2::Message::Request) : HTTP::Request
+        length = head.content_length
         if stream.read_finished?
           raise StreamError.new(Code::MESSAGE_ERROR, "content-length without a body") if length && length > 0
-          body = nil
         else
           body = Body.new(self, stream, length)
         end
 
-        request = HTTP::Request.new(method, resource, headers, body)
+        request = HTTP::Request.new(head.method, head.resource, head.headers, body)
         request.http3!
         request
       rescue ArgumentError

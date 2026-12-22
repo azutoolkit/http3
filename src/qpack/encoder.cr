@@ -52,10 +52,10 @@ module QPACK
 
     # A string literal, Huffman-encoded when that is shorter.
     private def self.string(io : IO, flags : UInt8, prefix : Int32, text : String) : Nil
-      encoded = HTTP2::HPACK.encoded_bytesize(text)
+      encoded = HTTP2::HPACK::Huffman.encoded_size(text)
       if encoded < text.bytesize
         integer(io, flags | (1_u8 << prefix), prefix, encoded)
-        HTTP2::HPACK.huffman_encode(io, text)
+        HTTP2::HPACK::Huffman.encode(io, text)
       else
         integer(io, flags, prefix, text.bytesize)
         io.write(text.to_slice)
