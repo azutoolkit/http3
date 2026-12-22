@@ -1,5 +1,7 @@
 # http3
 
+[![CI](https://github.com/azutoolkit/http3/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/azutoolkit/http3/actions/workflows/ci.yml)
+
 QUIC (RFC 9000, 9001, 9002), QPACK (RFC 9204) and an HTTP/3 server (RFC 9114) in Crystal.
 
 **Experimental.** The transport is written in Crystal on top of OpenSSL's TLS 1.3 handshake and ciphers. It passes
@@ -63,6 +65,10 @@ used once many handshakes are in progress, or always (`server.quic.retry`).
   concurrent streams, Retry, AES-GCM and ChaCha20-Poly1305.
 * The QPACK static table and codec are checked against lsqpack in both directions.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
+
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE)
